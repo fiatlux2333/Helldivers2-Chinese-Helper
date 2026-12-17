@@ -395,12 +395,39 @@ enum ChatTriggerSignal {
 }
 
 static CHAT_TRIGGER_TX: OnceLock<mpsc::Sender<ChatTriggerSignal>> = OnceLock::new();
+// Store the virtual key and modifier mask together for the hook and Raw Input.
 static WHEEL_KEY: AtomicU32 = AtomicU32::new(0);
+const WHEEL_CTRL: u32 = 1 << 8;
+const WHEEL_ALT: u32 = 1 << 9;
+const WHEEL_SHIFT: u32 = 1 << 10;
+
+fn wheel_modifiers_match(binding: u32) -> bool {
+    let down = |key: i32| (unsafe { GetAsyncKeyState(key) }) < 0;
+    if down(0x5B) || down(0x5C) { return false; }
+    let mut active = 0;
+    if down(VK_CONTROL.0 as i32) { active |= WHEEL_CTRL; }
+    if down(VK_MENU.0 as i32) { active |= WHEEL_ALT; }
+    if !matches!(binding, 0xA0 | 0xA1) && down(VK_SHIFT.0 as i32) { active |= WHEEL_SHIFT; }
+    active == (binding & !0xff)
+}
 static GAME_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 #[tauri::command]
 pub fn configure_wheel(key: String) -> Result<(), String> {
-    let vk = match key.as_str() {
+    let mut parts = key.rsplit('+');
+    let mut modifiers = 0;
+    let main = parts.next().unwrap_or_default();
+    for part in parts {
+        let mask = match part {
+            "Ctrl" => WHEEL_CTRL,
+            "Alt" => WHEEL_ALT,
+            "Shift" => WHEEL_SHIFT,
+            _ => return Err("不支持的修饰键".into()),
+        };
+        if modifiers & mask != 0 { return Err("修饰键重复".into()); }
+        modifiers |= mask;
+    }
+    let vk = match main {
         "" => 0,
         "ShiftRight" => 0xA1,
         "ShiftLeft" => 0xA0,
@@ -409,7 +436,10 @@ pub fn configure_wheel(key: String) -> Result<(), String> {
     if vk != 0 && vk == CHAT_TRIGGER_VK.load(Ordering::Acquire) {
         return Err("轮盘键与聊天键冲突".into());
     }
-    WHEEL_KEY.store(vk, Ordering::Release);
+    if modifiers != 0 && matches!(vk, 0 | 0xA0 | 0xA1) {
+        return Err("组合键需要一个主键".into());
+    }
+    WHEEL_KEY.store(vk | modifiers, Ordering::Release);
     Ok(())
 }
 
@@ -551,7 +581,7 @@ pub async fn wheel_focus(app: tauri::AppHandle, restore: bool) -> Result<(), Str
 }
 
 pub(super) fn release_wheel(vk: u32) -> bool {
-    if vk == 0 || vk != WHEEL_KEY.load(Ordering::Acquire)
+    if vk == 0 || vk != (WHEEL_KEY.load(Ordering::Acquire) & 0xff)
         || !QUICK_SHOUT_WHEEL_ACTIVE.swap(false, Ordering::AcqRel)
     {
         return false;
@@ -984,11 +1014,12 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         let message = wparam.0 as u32;
         let shift_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
         let shift_up = message == WM_KEYUP || message == WM_SYSKEYUP;
-        if event.vkCode == WHEEL_KEY.load(Ordering::Acquire) && event.vkCode != 0 && !event.flags.contains(LLKHF_INJECTED) {
+        let binding = WHEEL_KEY.load(Ordering::Acquire);
+        if event.vkCode == (binding & 0xff) && event.vkCode != 0 && !event.flags.contains(LLKHF_INJECTED) {
             if shift_down && QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire) {
                 return LRESULT(1);
             }
-            if shift_down && foreground_snapshot().state == ForegroundState::Game {
+            if shift_down && wheel_modifiers_match(binding) && foreground_snapshot().state == ForegroundState::Game {
                 if QUICK_SHOUT_WHEEL_ACTIVE
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()

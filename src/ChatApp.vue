@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import WheelFace from '@/components/WheelFace.vue'
-import { controls, defaults, keyLabel, wheelKeys } from '@/wheel'
+import { controls, defaults, keyLabel, validWheelKey, wheelBinding } from '@/wheel'
 import { PhysicalSize, PhysicalPosition } from '@tauri-apps/api/window'
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { openUrl } from '@tauri-apps/plugin-opener'
@@ -147,6 +147,35 @@ const isCalibrating = ref(false)
 const isQuickShouting = ref(false)
 const wheelOptions = reactive({ ...defaults })
 const wheelDraft = reactive({ ...defaults })
+const recordingWheel = ref(false)
+let pendingShift = ''
+
+function recordWheelKey(event: KeyboardEvent) {
+  if (!recordingWheel.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (event.repeat) return
+  if (event.type === 'keyup') {
+    if (event.code !== pendingShift || !pendingShift) return
+    wheelDraft.key = pendingShift
+    recordingWheel.value = false
+    return
+  }
+  pendingShift = ''
+  if (event.code === 'Escape') {
+    recordingWheel.value = false
+    return
+  }
+  if (event.key === 'Shift' && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    if (validWheelKey(event.code)) pendingShift = event.code
+    return
+  }
+  if (['Control', 'Alt', 'Meta'].includes(event.key)) return
+  const binding = wheelBinding(event)
+  if (binding) wheelDraft.key = binding
+  else setErrorTextNotice('无法录制', '请使用字母、数字、F1–F12、空格、Tab 或标点键，可搭配 Ctrl、Alt、Shift。')
+  recordingWheel.value = false
+}
 let wheelShown = false
 let wheelCancelled = false
 let wheelFinishing = false
@@ -1575,7 +1604,7 @@ function loadWheel() {
       const value = Number(saved[name] ?? (name === 'sensitivity' ? localStorage.getItem(QUICK_SHOUT_WHEEL_SENSITIVITY_KEY) : undefined))
       if (value >= min && value <= max) wheelOptions[name] = value
     }
-    if (wheelKeys.includes(saved.key)) wheelOptions.key = saved.key
+    if (validWheelKey(saved.key)) wheelOptions.key = saved.key
   } catch { /* use defaults */ }
   Object.assign(wheelDraft, wheelOptions)
 }
@@ -1585,8 +1614,11 @@ async function syncWheel() {
 }
 
 async function saveWheel() {
-  if (wheelDraft.key === settingsDraft.overlayChatKey) {
-    setErrorTextNotice('按键冲突', '请选择其他轮盘键')
+  const reserved = [restoreHotkey.accelerator.value, captureHotkey.accelerator.value,
+    ...settingsDraft.quickShouts.map(item => item.hotkey), ...settingsDraft.stratagemMacros.map(item => item.hotkey)]
+  if (wheelDraft.key.split('+').pop() === settingsDraft.overlayChatKey ||
+      reserved.some(key => formatHotkeyLabel(key).toLowerCase() === keyLabel(wheelDraft.key).toLowerCase())) {
+    setErrorTextNotice('按键冲突', '轮盘键与聊天键或其他快捷键冲突，请重新录制。')
     return
   }
   if (!await saveSettings({ quiet: true })) return
@@ -2710,9 +2742,17 @@ onUnmounted(() => {
                   :style="{ transform: 'scale(' + wheelDraft.size / 1400 + ')' }" />
               </div>
               <div class="settings-row">
-                <label>长按呼出，松开发送<select v-model="wheelDraft.key"><option v-for="key in wheelKeys" :key="key" :value="key">{{ keyLabel(key) }}</option></select></label>
+                <div class="wheel-binding">
+                  <span>轮盘快捷键</span>
+                  <button type="button" class="secondary-button" :disabled="anyBusy" :aria-pressed="recordingWheel"
+                    @click="pendingShift = ''; recordingWheel = !recordingWheel" @blur="recordingWheel = false"
+                    @keydown="recordWheelKey" @keyup="recordWheelKey">
+                    {{ recordingWheel ? '请按快捷键…' : keyLabel(wheelDraft.key) + ' · 录制' }}
+                  </button>
+                </div>
                 <button class="ghost-button" @click="Object.assign(wheelDraft, defaults)">恢复默认外观与按键</button>
               </div>
+              <p class="setting-help">点击录制后按单键或组合键（如 Ctrl+Q、Alt+Shift+F），按 Esc 取消录制。长按呼出，松开主键发送。</p>
               <div class="wheel-controls">
                 <label v-for="[name,title,min,max,step,unit] in controls" :key="name">
                   <span class="delay-setting-label">{{ title }} <output>{{ wheelDraft[name] }}{{ unit }}</output></span>
@@ -2936,6 +2976,8 @@ onUnmounted(() => {
 .delay-setting-label output { color: var(--accent); font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 .quick-shout-settings { padding-top: 4px; border-top: 1px solid var(--line); }
 .wheel-preview { display:grid; place-content:center; height:310px; overflow:hidden; background:#11140f; border:1px solid var(--line); border-radius:8px; }
+.wheel-binding { display:flex; align-items:center; gap:12px; }
+.wheel-binding button[aria-pressed="true"] { color:var(--accent); border-color:var(--accent); }
 .wheel-controls { display:grid; grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); gap:12px 20px; }
 .setting-help { margin: -4px 0 12px; color: var(--text-muted); font-size: 11px; line-height: 1.45; }
 .stratagem-settings { margin-top: 2px; }
