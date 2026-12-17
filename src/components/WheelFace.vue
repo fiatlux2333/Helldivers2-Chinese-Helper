@@ -18,6 +18,7 @@ function position(i: number) {
     <div class="hub"><small>QUICK COMMS</small>
       <strong>{{ phrases[selected]?.label || '快捷喊话' }}</strong>
       <span>{{ selected < 0 ? '移向短语' : '松开发送' }}</span>
+      <span v-if="selected >= 0" class="cancel-hint">移回中心取消</span>
     </div>
     <slot />
   </div>
@@ -28,6 +29,7 @@ function position(i: number) {
 .hub { left:50%; top:50%; width:154px; height:154px; border-radius:50%; gap:7px; background:#11140f; color:var(--text-secondary); }
 small { color:var(--accent); letter-spacing:.13em; font-size:10px; font-weight:800; }
 b,strong { max-width:90%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.cancel-hint { font-size:11px; line-height:1.3; white-space:nowrap; color:var(--text-muted); }
 strong { font-size:17px; color:var(--text); }
 .picked { background:var(--accent); border-color:var(--accent); color:#11140f; }
 .picked small { color:inherit; }

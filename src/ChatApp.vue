@@ -2722,7 +2722,7 @@ onUnmounted(() => {
               <p class="setting-help">按 Esc 或移回中心取消。短语按列表顺序顺时针排列，宽度会随数量和半径自动限制。</p>
               <section class="quick-shout-settings" aria-labelledby="quick-shout-settings-heading">
                 <div class="subsection-heading">
-                  <div><p class="eyebrow">QUICK COMMS</p><h3 id="quick-shout-settings-heading">快捷喊话预设</h3></div>
+                  <div><p class="eyebrow">QUICK COMMS</p><h3 id="quick-shout-settings-heading">快捷喊话预设 <small class="preset-limit">最大可添加12条</small></h3></div>
                   <button class="secondary-button" type="button" :disabled="anyBusy || settingsDraft.quickShouts.length >= 12" @click="addQuickShout">添加</button>
                 </div>
                 <div class="quick-shout-editor-list">
@@ -2889,6 +2889,7 @@ onUnmounted(() => {
 .stratagem-global-delay-actions .secondary-button, .stratagem-global-delay-actions .ghost-button { min-height: 32px; padding: 0 12px; border-radius: 6px; font-size: 11px; }
 .subsection-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 11px; }
 .subsection-heading h3 { margin: 2px 0 0; color: var(--text); font-size: 15px; letter-spacing: 0; }
+.preset-limit { margin-left: 6px; color: var(--text-muted); font-size: 12px; font-weight: 400; white-space: nowrap; }
 .subsection-heading > span { color: var(--text-muted); font-size: 10px; }
 .quick-shout-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .quick-shout-button { display: grid; grid-template-rows: 20px 17px; min-width: 0; min-height: 52px; align-content: center; justify-items: start; padding: 7px 10px; overflow: hidden; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface-soft); color: var(--text-secondary); cursor: pointer; text-align: left; }
