@@ -90,6 +90,7 @@ pub fn run() {
             commands::check_for_updates,
             commands::preview_text,
             commands::begin_probe_session,
+            commands::auto_probe_game,
             commands::inject_probe_text,
             commands::get_integrity_diagnostic,
             commands::get_session_state,

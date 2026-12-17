@@ -426,10 +426,22 @@ pub async fn wheel_focus(app: tauri::AppHandle, restore: bool) -> Result<(), Str
     if current != target {
         unsafe { let _ = SetForegroundWindow(windows::Win32::Foundation::HWND(target)); }
     }
-    if unsafe { GetForegroundWindow() }.0 != target {
-        return Err("切换焦点失败，已取消喊话".into());
+    // A cross-thread activation can complete after SetForegroundWindow returns.
+    for _ in 0..15 {
+        let foreground = unsafe { GetForegroundWindow() }.0;
+        if foreground == target {
+            return Ok(());
+        }
+        if !foreground.is_null() && foreground != game && foreground != overlay {
+            return Err("前台已改变，已取消喊话".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    Ok(())
+    // Raw mouse input still works if Windows keeps the game in front.
+    if unsafe { GetForegroundWindow() }.0 == game {
+        return Ok(());
+    }
+    Err("切换焦点失败，已取消喊话".into())
 }
 
 pub(super) fn release_wheel(vk: u32) -> bool {

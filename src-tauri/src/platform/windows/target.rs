@@ -2,7 +2,6 @@ use crate::{core::session::TargetIdentity, platform::TargetDiagnostic};
 use std::{ffi::c_void, mem::size_of, thread, time::Duration};
 #[cfg(debug_assertions)]
 use windows::Win32::Foundation::{SetLastError, WIN32_ERROR};
-#[cfg(debug_assertions)]
 use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
 use windows::Win32::{
     Foundation::{CloseHandle, FILETIME, GetLastError, HWND, LPARAM},
@@ -94,6 +93,36 @@ pub fn foreground_diagnostic(title_keyword: &str) -> Result<TargetDiagnostic, Ta
     }
 
     unreachable!("foreground diagnostic retry loop must return")
+}
+
+pub fn find_game(keyword: &str) -> Result<Option<TargetDiagnostic>, TargetError> {
+    unsafe extern "system" fn collect(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
+        if unsafe { IsWindowVisible(hwnd).as_bool() }
+            && window_class_name(hwnd).is_some_and(|c| c.eq_ignore_ascii_case(HD2_WINDOW_CLASS))
+        {
+            // EnumWindows calls synchronously while the vector is alive.
+            unsafe { &mut *(param.0 as *mut Vec<HWND>) }.push(hwnd);
+        }
+        true.into()
+    }
+    let mut windows = Vec::<HWND>::new();
+    unsafe { EnumWindows(Some(collect), LPARAM((&mut windows as *mut Vec<HWND>) as isize)) }
+        .map_err(|_| TargetError::WindowStateUnavailable)?;
+    if windows.is_empty() {
+        return Ok(None);
+    }
+    let ids = list_process_ids_by_names(HD2_PROCESS_NAMES)?;
+    let mut found = None;
+    for hwnd in windows {
+        let Ok(info) = foreground_diagnostic_once(hwnd, keyword) else { continue };
+        if info.title_matches && info.identity.as_ref().is_some_and(|id| ids.contains(&id.process_id)) {
+            if found.is_some() {
+                return Ok(None);
+            }
+            found = Some(info);
+        }
+    }
+    Ok(found)
 }
 
 fn foreground_diagnostic_once(

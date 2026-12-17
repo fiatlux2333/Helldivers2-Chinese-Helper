@@ -164,7 +164,7 @@ const captureToken = ref(0)
 const submitOnEnterRelease = ref<SubmitIntent | null>(null)
 const noticeTone = ref<NoticeTone>('idle')
 const noticeTitle = ref('等待目标')
-const noticeMessage = ref('先捕获游戏窗口，再输入消息或配置聊天翻译。')
+const noticeMessage = ref('正在自动查找绝地潜兵 2 的游戏窗口。')
 const noticeActions = ref<ErrorRecoveryAction[]>([])
 const lastOutgoingTranslation = ref<string | null>(null)
 const translationHistory = ref<TranslationHistoryItem[]>([])
@@ -944,6 +944,47 @@ async function exportLogs(): Promise<void> {
     setErrorNotice('导出诊断日志失败', error)
   } finally {
     isExportingLogs.value = false
+  }
+}
+
+let probeTimer: number | undefined
+let probing = false
+function probeBusy() {
+  return anyBusy.value || wheelShown || wheelFinishing || quickShoutWheelOpening.value ||
+    gameOverlay.isCompact.value || isRefreshing.value
+}
+
+async function detectGame() {
+  if (probing || probeBusy()) return
+  probing = true
+  const token = captureToken.value
+  const previous = activeGeneration.value
+  try {
+    const session = await invoke<Awaited<ReturnType<typeof beginProbeSession>> | null>('auto_probe_game')
+    if (token !== captureToken.value || previous !== activeGeneration.value || probeBusy()) return
+    if (!session) {
+      if (previous !== null) {
+        activeGeneration.value = null
+        target.value = null
+        overlayArmed.value = false
+        closeGameChatInput('game_unavailable')
+        setNotice('idle', '等待游戏窗口', '游戏启动或还原后会自动重新检测。')
+      }
+      return
+    }
+    const changed = previous !== session.generation
+    activeGeneration.value = session.generation
+    target.value = normalizeTarget(session.diagnostic, session.integrity)
+    overlayArmed.value = savedSettings.gameOverlayEnabled
+    if (changed && noticeTone.value === 'idle') {
+      setNotice('success', '已自动锁定 HD2', '可直接输入消息或使用快捷喊话。')
+    }
+  } catch (error) {
+    if (token === captureToken.value && !probeBusy() && noticeTitle.value !== '自动检测失败' && !previous) {
+      setErrorNotice('自动检测失败', error)
+    }
+  } finally {
+    probing = false
   }
 }
 
@@ -2356,10 +2397,16 @@ onMounted(async () => {
     setErrorNotice('初始化失败', error)
   }
   if (!desktopRuntime) await refreshTarget()
-  else void runUpdateCheck(false)
+  else {
+    void detectGame()
+    probeTimer = window.setInterval(detectGame, 2500)
+    void runUpdateCheck(false)
+  }
 })
 
 onUnmounted(() => {
+  window.clearInterval(probeTimer)
+  captureToken.value += 1
   for (const unlisten of unlisteners.splice(0)) unlisten()
   stopQuickHotkeyRecording()
   stopStratagemHotkeyRecording()
