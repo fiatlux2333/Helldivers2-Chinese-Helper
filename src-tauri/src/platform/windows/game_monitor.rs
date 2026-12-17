@@ -414,7 +414,9 @@ pub fn configure_wheel(key: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn wheel_focus(app: tauri::AppHandle, restore: bool) -> Result<(), String> {
-    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SetCursorPos, SetForegroundWindow};
+    use windows::Win32::Foundation::{HWND, RECT};
+    super::raw_mouse::set_mouse_ready(false);
     let wheel = app.get_webview_window("quick-shout-wheel").ok_or("轮盘窗口不存在")?;
     let overlay = wheel.hwnd().map_err(|e| e.to_string())?.0;
     let game = GAME_WINDOW.load(Ordering::Acquire) as *mut std::ffi::c_void;
@@ -426,10 +428,24 @@ pub async fn wheel_focus(app: tauri::AppHandle, restore: bool) -> Result<(), Str
     if current != target {
         unsafe { let _ = SetForegroundWindow(windows::Win32::Foundation::HWND(target)); }
     }
+    // The main window calls this command only after the wheel is shown.
+    if !restore {
+        super::raw_mouse::set_mouse_ready(true);
+    }
     // A cross-thread activation can complete after SetForegroundWindow returns.
     for _ in 0..15 {
         let foreground = unsafe { GetForegroundWindow() }.0;
         if foreground == target {
+            if !restore && QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire) {
+                let mut rect = RECT::default();
+                if unsafe { GetWindowRect(HWND(overlay), &mut rect) }.is_ok()
+                    && unsafe { GetForegroundWindow() }.0 == overlay
+                {
+                    let x = rect.left + (rect.right - rect.left) / 2;
+                    let y = rect.top + (rect.bottom - rect.top) / 2;
+                    let _ = unsafe { SetCursorPos(x, y) };
+                }
+            }
             return Ok(());
         }
         if !foreground.is_null() && foreground != game && foreground != overlay {

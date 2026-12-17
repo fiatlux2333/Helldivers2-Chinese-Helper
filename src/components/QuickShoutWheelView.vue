@@ -22,7 +22,6 @@ const CENTER = WHEEL_SIZE / 2
 const MAX_CURSOR_RADIUS = 170
 const MIN_SELECTION_RADIUS = 32
 const unlisteners: UnlistenFn[] = []
-let pendingMouseDelta = { dx: 0, dy: 0 }
 
 const visible = ref(false)
 const phrases = ref<QuickShout[]>([])
@@ -57,10 +56,7 @@ function trackMouse(dx: number, dy: number): void {
 }
 
 async function finishWheel(): Promise<void> {
-  if (!visible.value) {
-    pendingMouseDelta = { dx: 0, dy: 0 }
-    return
-  }
+  if (!visible.value) return
   visible.value = false
   const selected = selectedIndex.value >= 0 ? phrases.value[selectedIndex.value] : undefined
   selectedIndex.value = -1
@@ -89,17 +85,10 @@ onMounted(async () => {
       cursor.value = { x: CENTER, y: CENTER }
       selectedIndex.value = -1
       visible.value = phrases.value.length > 0
-      if (visible.value) {
-        trackMouse(pendingMouseDelta.dx, pendingMouseDelta.dy)
-        pendingMouseDelta = { dx: 0, dy: 0 }
-      }
+
     }),
     await listen<{ dx: number; dy: number }>(MOUSE_DELTA_EVENT, (event) => {
       if (visible.value) trackMouse(event.payload.dx, event.payload.dy)
-      else {
-        pendingMouseDelta.dx += event.payload.dx
-        pendingMouseDelta.dy += event.payload.dy
-      }
     }),
     await listen<boolean>(CLOSE_EVENT, (event) => {
       if (!event.payload) selectedIndex.value = -1
@@ -134,6 +123,7 @@ html.quick-shout-wheel-document, html.quick-shout-wheel-document body, html.quic
   inset: 0;
   display: grid;
   place-content: center;
+  cursor: none;
   overflow: hidden;
 }
 .quick-shout-wheel-document .dot { position:absolute; width:12px; height:12px; border-radius:50%; transform:translate(-50%,-50%); background:#fff; border:2px solid #11140f; }

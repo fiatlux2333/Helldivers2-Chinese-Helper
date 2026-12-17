@@ -19,6 +19,7 @@ type Hinstance = *mut c_void;
 type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
 
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+static MOUSE_READY: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Serialize)]
@@ -34,7 +35,13 @@ pub fn start(app: tauri::AppHandle) {
 }
 
 pub fn set_active(active: bool) {
+    MOUSE_READY.store(false, Ordering::Release);
     ACTIVE.store(active, Ordering::Release);
+}
+
+// Keep listening for key-up during startup, but discard camera movement.
+pub fn set_mouse_ready(ready: bool) {
+    MOUSE_READY.store(ready, Ordering::Release);
 }
 
 #[repr(C)]
@@ -250,7 +257,9 @@ unsafe extern "system" fn window_proc(
                         super::game_monitor::release_wheel(vk);
                     }
                 }
-                if header.kind == 0 && read >= header_size + size_of::<RawMouse>() as u32 {
+                if header.kind == 0 && MOUSE_READY.load(Ordering::Acquire)
+                    && read >= header_size + size_of::<RawMouse>() as u32
+                {
                     let mouse = unsafe {
                         &*(storage
                             .as_ptr()
