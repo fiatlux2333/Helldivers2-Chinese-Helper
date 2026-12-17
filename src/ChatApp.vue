@@ -148,7 +148,7 @@ const isQuickShouting = ref(false)
 const wheelOptions = reactive({ ...defaults })
 const wheelDraft = reactive({ ...defaults })
 const recordingWheel = ref(false)
-let pendingShift = ''
+let pendingModifier = ''
 
 function recordWheelKey(event: KeyboardEvent) {
   if (!recordingWheel.value) return
@@ -156,18 +156,20 @@ function recordWheelKey(event: KeyboardEvent) {
   event.stopPropagation()
   if (event.repeat) return
   if (event.type === 'keyup') {
-    if (event.code !== pendingShift || !pendingShift) return
-    wheelDraft.key = pendingShift
+    if (event.code !== pendingModifier || !pendingModifier) return
+    wheelDraft.key = pendingModifier
     recordingWheel.value = false
     return
   }
-  pendingShift = ''
+  pendingModifier = ''
   if (event.code === 'Escape') {
     recordingWheel.value = false
     return
   }
-  if (event.key === 'Shift' && !event.ctrlKey && !event.altKey && !event.metaKey) {
-    if (validWheelKey(event.code)) pendingShift = event.code
+  const singleModifier = (event.key === 'Shift' && !event.ctrlKey) ||
+    (event.key === 'Control' && !event.shiftKey)
+  if (singleModifier && !event.altKey && !event.metaKey) {
+    if (validWheelKey(event.code)) pendingModifier = event.code
     return
   }
   if (['Control', 'Alt', 'Meta'].includes(event.key)) return
@@ -2745,14 +2747,14 @@ onUnmounted(() => {
                 <div class="wheel-binding">
                   <span>轮盘快捷键</span>
                   <button type="button" class="secondary-button" :disabled="anyBusy" :aria-pressed="recordingWheel"
-                    @click="pendingShift = ''; recordingWheel = !recordingWheel" @blur="recordingWheel = false"
+                    @click="pendingModifier = ''; recordingWheel = !recordingWheel" @blur="recordingWheel = false"
                     @keydown="recordWheelKey" @keyup="recordWheelKey">
                     {{ recordingWheel ? '请按快捷键…' : keyLabel(wheelDraft.key) + ' · 录制' }}
                   </button>
                 </div>
                 <button class="ghost-button" @click="Object.assign(wheelDraft, defaults)">恢复默认外观与按键</button>
               </div>
-              <p class="setting-help">点击录制后按单键或组合键（如 Ctrl+Q、Alt+Shift+F），按 Esc 取消录制。长按呼出，松开主键发送。</p>
+              <p class="setting-help">点击录制后按下并松开单键（支持左右 Ctrl、Shift），或按组合键（如 Ctrl+Q、Alt+Shift+F），按 Esc 取消录制。长按呼出，松开主键发送。</p>
               <div class="wheel-controls">
                 <label v-for="[name,title,min,max,step,unit] in controls" :key="name">
                   <span class="delay-setting-label">{{ title }} <output>{{ wheelDraft[name] }}{{ unit }}</output></span>

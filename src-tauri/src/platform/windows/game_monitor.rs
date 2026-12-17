@@ -405,7 +405,7 @@ fn wheel_modifiers_match(binding: u32) -> bool {
     let down = |key: i32| (unsafe { GetAsyncKeyState(key) }) < 0;
     if down(0x5B) || down(0x5C) { return false; }
     let mut active = 0;
-    if down(VK_CONTROL.0 as i32) { active |= WHEEL_CTRL; }
+    if !matches!(binding, 0xA2 | 0xA3) && down(VK_CONTROL.0 as i32) { active |= WHEEL_CTRL; }
     if down(VK_MENU.0 as i32) { active |= WHEEL_ALT; }
     if !matches!(binding, 0xA0 | 0xA1) && down(VK_SHIFT.0 as i32) { active |= WHEEL_SHIFT; }
     active == (binding & !0xff)
@@ -431,12 +431,14 @@ pub fn configure_wheel(key: String) -> Result<(), String> {
         "" => 0,
         "ShiftRight" => 0xA1,
         "ShiftLeft" => 0xA0,
+        "ControlLeft" => 0xA2,
+        "ControlRight" => 0xA3,
         code => virtual_key_for_code(code).ok_or("不支持这个按键")?,
     };
     if vk != 0 && vk == CHAT_TRIGGER_VK.load(Ordering::Acquire) {
         return Err("轮盘键与聊天键冲突".into());
     }
-    if modifiers != 0 && matches!(vk, 0 | 0xA0 | 0xA1) {
+    if modifiers != 0 && matches!(vk, 0 | 0xA0..=0xA3) {
         return Err("组合键需要一个主键".into());
     }
     WHEEL_KEY.store(vk | modifiers, Ordering::Release);

@@ -252,6 +252,9 @@ unsafe extern "system" fn window_proc(
                         let vk = match (key.vk, key.scan) {
                             (0x10, 0x36) => 0xA1,
                             (0x10, 0x2A) => 0xA0,
+                            // RI_KEY_E0 distinguishes right Ctrl from left Ctrl.
+                            (0x11, _) if key.flags & 0x02 != 0 => 0xA3,
+                            (0x11, _) => 0xA2,
                             _ => u32::from(key.vk),
                         };
                         super::game_monitor::release_wheel(vk);

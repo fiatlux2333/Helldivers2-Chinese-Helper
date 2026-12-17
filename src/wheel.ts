@@ -7,7 +7,7 @@ const wheelKeys = ['Backquote', 'Tab', 'Space', 'Minus', 'Equal', 'BracketLeft',
   ...Array.from({ length: 12 }, (_, i) => 'F' + (i + 1))]
 export function validWheelKey(key: unknown): key is string {
   if (typeof key !== 'string') return false
-  if (key === 'ShiftRight' || key === 'ShiftLeft') return true
+  if (['ShiftRight', 'ShiftLeft', 'ControlLeft', 'ControlRight'].includes(key)) return true
   const parts = key.split('+')
   const code = parts.pop()!
   return wheelKeys.includes(code) && ['Ctrl', 'Alt', 'Shift'].filter(m => parts.includes(m)).join('+') === parts.join('+')
@@ -18,6 +18,8 @@ export function wheelBinding(e: KeyboardEvent) {
   return !e.metaKey && validWheelKey(key) ? key : null
 }
 export function keyLabel(key: string) {
+  if (key === 'ControlLeft') return '左 Ctrl'
+  if (key === 'ControlRight') return '右 Ctrl'
   return key === 'ShiftRight' ? '右 Shift' : key === 'ShiftLeft' ? '左 Shift' : key.replace(/(^|\+)(Key|Digit)/, '$1')
 }
 export const controls = [
