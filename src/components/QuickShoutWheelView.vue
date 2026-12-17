@@ -79,6 +79,7 @@ onMounted(async () => {
   document.documentElement.classList.add('quick-shout-wheel-document')
   unlisteners.push(
     await listen<{ phrases: QuickShout[]; options: WheelOptions }>(OPEN_EVENT, (event) => {
+      window.getSelection()?.removeAllRanges()
       phrases.value = event.payload.phrases.slice(0, 12)
       options.value = event.payload.options
       fitWheel()
@@ -107,7 +108,8 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="visible" class="wheel-viewport">
+  <div v-if="visible" class="wheel-viewport"
+    @selectstart.prevent @dragstart.prevent @mousedown.prevent @contextmenu.prevent>
     <WheelFace :phrases="phrases" :options="options" :selected="selectedIndex"
       :style="{ transform: 'scale(' + wheelScale + ')' }">
       <span class="dot" :style="cursorStyle" />
@@ -117,6 +119,13 @@ onUnmounted(() => {
 <style>
 html.quick-shout-wheel-document, html.quick-shout-wheel-document body, html.quick-shout-wheel-document #app {
   background: transparent !important; margin:0; padding:0; min-width:0; min-height:0; overflow:hidden;
+}
+/* The game overlay uses Raw Input for aiming, never DOM text selection. */
+html.quick-shout-wheel-document,
+html.quick-shout-wheel-document * {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-user-drag: none;
 }
 .wheel-viewport {
   position: fixed;
