@@ -4,7 +4,7 @@ import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import WheelFace from '@/components/WheelFace.vue'
 import { controls, defaults, keyLabel, wheelKeys } from '@/wheel'
-import { LogicalSize, PhysicalPosition } from '@tauri-apps/api/window'
+import { PhysicalSize, PhysicalPosition } from '@tauri-apps/api/window'
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { openUrl } from '@tauri-apps/plugin-opener'
 
@@ -1596,14 +1596,15 @@ async function openQuickShoutWheel(foreground: GameForegroundEvent): Promise<voi
     if (!wheel) throw new Error('快捷喊话轮盘窗口尚未创建')
     const logicalSize = wheelOptions.size
     wheelCancelled = false
-    await wheel.setSize(new LogicalSize(logicalSize, logicalSize))
+
     const scale = foreground.scaleFactor ?? 1
-    const physicalSize = logicalSize * scale
+    const physicalSize = Math.max(1, Math.min(Math.round(logicalSize * scale), area.width, area.height))
     await wheel.setIgnoreCursorEvents(false)
     await wheel.setPosition(new PhysicalPosition(
       Math.round(area.x + (area.width - physicalSize) / 2),
       Math.round(area.y + (area.height - physicalSize) / 2),
     ))
+    await wheel.setSize(new PhysicalSize(physicalSize, physicalSize))
     await emitTo('quick-shout-wheel', 'quick-shout-wheel-show', {
       phrases,
       options: { ...wheelOptions },
