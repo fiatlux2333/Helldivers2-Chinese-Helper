@@ -128,8 +128,8 @@ unsafe extern "system" {
 }
 
 fn run_message_window() {
-    let class_name: Vec<u16> = format!("{CLASS_NAME}\\0").encode_utf16().collect();
-    let window_name: Vec<u16> = "HD2CN Raw Mouse\\0".encode_utf16().collect();
+    let class_name: Vec<u16> = format!("{CLASS_NAME}\0").encode_utf16().collect();
+    let window_name: Vec<u16> = "HD2CN Raw Mouse\0".encode_utf16().collect();
     unsafe {
         let instance = GetModuleHandleW(null_mut());
         let class = WindowClassExW {
