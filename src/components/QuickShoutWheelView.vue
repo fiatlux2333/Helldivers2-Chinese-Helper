@@ -6,17 +6,20 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { QuickShout } from '@/types/ipc'
 
 const OPEN_EVENT = 'quick-shout-wheel-show'
-const CLOSE_EVENT = 'quick-shout-wheel-close'
+const CLOSE_EVENT = 'quick-shout-wheel-finish'
 const MOUSE_DELTA_EVENT = 'quick-shout-wheel-mouse-delta'
 const SELECTED_EVENT = 'quick-shout-wheel-selected'
 const WHEEL_SIZE = 520
+const DEFAULT_SENSITIVITY = 0.24
 const CENTER = WHEEL_SIZE / 2
 const MAX_CURSOR_RADIUS = 170
 const MIN_SELECTION_RADIUS = 32
 const unlisteners: UnlistenFn[] = []
+let pendingMouseDelta = { dx: 0, dy: 0 }
 
 const visible = ref(false)
 const phrases = ref<QuickShout[]>([])
+const sensitivity = ref(DEFAULT_SENSITIVITY)
 const selectedIndex = ref(-1)
 const cursor = ref({ x: CENTER, y: CENTER })
 
@@ -35,7 +38,7 @@ function phrasePosition(index: number): Record<string, string> {
 }
 
 function trackMouse(dx: number, dy: number): void {
-  const scale = 0.24
+  const scale = sensitivity.value
   let x = cursor.value.x - CENTER + dx * scale
   let y = cursor.value.y - CENTER + dy * scale
   const distance = Math.hypot(x, y)
@@ -56,7 +59,10 @@ function trackMouse(dx: number, dy: number): void {
 }
 
 async function finishWheel(): Promise<void> {
-  if (!visible.value) return
+  if (!visible.value) {
+    pendingMouseDelta = { dx: 0, dy: 0 }
+    return
+  }
   visible.value = false
   const selected = selectedIndex.value >= 0 ? phrases.value[selectedIndex.value] : undefined
   selectedIndex.value = -1
@@ -67,14 +73,23 @@ async function finishWheel(): Promise<void> {
 onMounted(async () => {
   document.documentElement.classList.add('quick-shout-wheel-document')
   unlisteners.push(
-    await listen<QuickShout[]>(OPEN_EVENT, (event) => {
-      phrases.value = event.payload.slice(0, 12)
+    await listen<{ phrases: QuickShout[]; sensitivity: number }>(OPEN_EVENT, (event) => {
+      phrases.value = event.payload.phrases.slice(0, 12)
+      sensitivity.value = Math.min(0.8, Math.max(0.08, event.payload.sensitivity || DEFAULT_SENSITIVITY))
       cursor.value = { x: CENTER, y: CENTER }
       selectedIndex.value = -1
       visible.value = phrases.value.length > 0
+      if (visible.value) {
+        trackMouse(pendingMouseDelta.dx, pendingMouseDelta.dy)
+        pendingMouseDelta = { dx: 0, dy: 0 }
+      }
     }),
     await listen<{ dx: number; dy: number }>(MOUSE_DELTA_EVENT, (event) => {
       if (visible.value) trackMouse(event.payload.dx, event.payload.dy)
+      else {
+        pendingMouseDelta.dx += event.payload.dx
+        pendingMouseDelta.dy += event.payload.dy
+      }
     }),
     await listen(CLOSE_EVENT, () => {
       void finishWheel()

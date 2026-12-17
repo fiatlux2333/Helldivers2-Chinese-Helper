@@ -83,6 +83,8 @@ const MIN_QUICK_SHOUT_FOCUS_DELAY_MS = 100
 const MAX_QUICK_SHOUT_FOCUS_DELAY_MS = 1_000
 const QUICK_SHOUT_FOCUS_DELAY_STEP_MS = 50
 const DEFAULT_QUICK_SHOUT_FOCUS_DELAY_MS = 300
+const QUICK_SHOUT_WHEEL_SENSITIVITY_KEY = 'hd2cn.quickShoutWheelSensitivity'
+const DEFAULT_QUICK_SHOUT_WHEEL_SENSITIVITY = 0.24
 const MIN_GAME_INPUT_DELAY_MS = 10
 const MAX_GAME_INPUT_DELAY_MS = 30
 const GAME_INPUT_DELAY_STEP_MS = 5
@@ -140,6 +142,9 @@ const isCheckingUpdates = ref(false)
 const isExportingLogs = ref(false)
 const isCalibrating = ref(false)
 const isQuickShouting = ref(false)
+const quickShoutWheelSensitivity = ref(DEFAULT_QUICK_SHOUT_WHEEL_SENSITIVITY)
+const quickShoutWheelOpening = ref(false)
+const quickShoutWheelClosePending = ref(false)
 const isStratagemRunning = ref(false)
 const isRecoveringInput = ref(false)
 const quickHotkeyRecordingIndex = ref<number | null>(null)
@@ -1515,6 +1520,23 @@ async function runQuickShout(shout: QuickShout, source: 'button' | 'hotkey' | 'w
   }
 }
 
+function loadQuickShoutWheelSensitivity(): void {
+  try {
+    const stored = Number(window.localStorage.getItem(QUICK_SHOUT_WHEEL_SENSITIVITY_KEY))
+    if (Number.isFinite(stored) && stored >= 0.08 && stored <= 0.8) quickShoutWheelSensitivity.value = stored
+  } catch {
+    // Storage can be unavailable in restricted WebView profiles; keep the default.
+  }
+}
+
+function persistQuickShoutWheelSensitivity(): void {
+  try {
+    window.localStorage.setItem(QUICK_SHOUT_WHEEL_SENSITIVITY_KEY, String(quickShoutWheelSensitivity.value))
+  } catch {
+    setErrorTextNotice('灵敏度未保存', '无法写入本地设置。')
+  }
+}
+
 async function openQuickShoutWheel(foreground: GameForegroundEvent): Promise<void> {
   if (anyBusy.value || quickShoutHotkeys.isSyncing.value) return
   const phrases = savedSettings.quickShouts.filter((item) => item.message.trim().length > 0)
@@ -1524,18 +1546,31 @@ async function openQuickShoutWheel(foreground: GameForegroundEvent): Promise<voi
   }
   const area = foreground.workArea
   if (!area) return
-  const wheel = await WebviewWindow.getByLabel('quick-shout-wheel')
-  if (!wheel) throw new Error('快捷喊话轮盘窗口尚未创建')
-  const logicalSize = 520
-  const scale = foreground.scaleFactor ?? 1
-  const physicalSize = logicalSize * scale
-  await wheel.setIgnoreCursorEvents(true)
-  await wheel.setPosition(new PhysicalPosition(
-    Math.round(area.x + (area.width - physicalSize) / 2),
-    Math.round(area.y + (area.height - physicalSize) / 2),
-  ))
-  await emitTo('quick-shout-wheel', 'quick-shout-wheel-show', phrases)
-  await wheel.show()
+  quickShoutWheelOpening.value = true
+  quickShoutWheelClosePending.value = false
+  try {
+    const wheel = await WebviewWindow.getByLabel('quick-shout-wheel')
+    if (!wheel) throw new Error('快捷喊话轮盘窗口尚未创建')
+    const logicalSize = 520
+    const scale = foreground.scaleFactor ?? 1
+    const physicalSize = logicalSize * scale
+    await wheel.setIgnoreCursorEvents(true)
+    await wheel.setPosition(new PhysicalPosition(
+      Math.round(area.x + (area.width - physicalSize) / 2),
+      Math.round(area.y + (area.height - physicalSize) / 2),
+    ))
+    await emitTo('quick-shout-wheel', 'quick-shout-wheel-show', {
+      phrases,
+      sensitivity: quickShoutWheelSensitivity.value,
+    })
+    await wheel.show()
+  } finally {
+    quickShoutWheelOpening.value = false
+    if (quickShoutWheelClosePending.value) {
+      quickShoutWheelClosePending.value = false
+      await emitTo('quick-shout-wheel', 'quick-shout-wheel-finish')
+    }
+  }
 }
 
 function addQuickShout(): void {
@@ -2215,6 +2250,7 @@ function showView(view: AppView): void {
 }
 
 onMounted(async () => {
+  loadQuickShoutWheelSensitivity()
   focusInput()
   try {
     const [settings, languages] = await Promise.all([getTranslationSettings(), listOcrLanguages()])
@@ -2227,6 +2263,13 @@ onMounted(async () => {
         }),
         await listen<QuickShout>('quick-shout-wheel-selected', (event) => {
           void runQuickShout(event.payload, 'wheel')
+        }),
+        await listen<void>('quick-shout-wheel-close', () => {
+          if (quickShoutWheelOpening.value) {
+            quickShoutWheelClosePending.value = true
+            return
+          }
+          void emitTo('quick-shout-wheel', 'quick-shout-wheel-finish')
         }),
         await listen<GameForegroundEvent>('game-chat-key-physical', (event) => {
           if (event.payload.state === 'game') observePhysicalGameChatKey()
@@ -2594,6 +2637,11 @@ onUnmounted(() => {
                 <span class="delay-setting-label">聊天框文字焦点等待 <output>{{ settingsDraft.quickShoutFocusDelayMs }} ms</output></span>
                 <input v-model.number="settingsDraft.quickShoutFocusDelayMs" type="range" :min="MIN_QUICK_SHOUT_FOCUS_DELAY_MS" :max="MAX_QUICK_SHOUT_FOCUS_DELAY_MS" :step="QUICK_SHOUT_FOCUS_DELAY_STEP_MS" />
               </label>
+              <label class="delay-setting">
+                <span class="delay-setting-label">轮盘鼠标灵敏度 <output>{{ quickShoutWheelSensitivity.toFixed(2) }}×</output></span>
+                <input v-model.number="quickShoutWheelSensitivity" type="range" min="0.08" max="0.8" step="0.04" @change="persistQuickShoutWheelSensitivity" />
+              </label>
+              <p class="setting-help">使用 Raw Input 相对位移。Windows 无法通用读取鼠标硬件 DPI；此项用于按不同鼠标灵敏度调整轮盘移动幅度。</p>
               <section class="quick-shout-settings" aria-labelledby="quick-shout-settings-heading">
                 <div class="subsection-heading">
                   <div><p class="eyebrow">QUICK COMMS</p><h3 id="quick-shout-settings-heading">快捷喊话预设</h3></div>
@@ -2757,6 +2805,7 @@ onUnmounted(() => {
 .delay-setting-label { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .delay-setting-label output { color: var(--accent); font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 .quick-shout-settings { padding-top: 4px; border-top: 1px solid var(--line); }
+.setting-help { margin: -4px 0 12px; color: var(--text-muted); font-size: 11px; line-height: 1.45; }
 .stratagem-settings { margin-top: 2px; }
 .quick-shout-editor-list { display: grid; gap: 9px; }
 .quick-shout-editor { display: grid; grid-template-columns: minmax(100px, .55fr) minmax(180px, 1.45fr); gap: 10px; padding: 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-soft); }
