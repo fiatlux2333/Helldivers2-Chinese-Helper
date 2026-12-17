@@ -149,23 +149,41 @@ const wheelOptions = reactive({ ...defaults })
 const wheelDraft = reactive({ ...defaults })
 const recordingWheel = ref(false)
 let pendingModifier = ''
+const wheelClearTimer = ref<number | undefined>(undefined)
+
+function stopWheelRecording() {
+  window.clearTimeout(wheelClearTimer.value)
+  wheelClearTimer.value = undefined
+  pendingModifier = ''
+  recordingWheel.value = false
+}
 
 function recordWheelKey(event: KeyboardEvent) {
   if (!recordingWheel.value) return
   event.preventDefault()
   event.stopPropagation()
   if (event.repeat) return
+  if (event.code === 'Escape') {
+    if (event.type === 'keyup') {
+      stopWheelRecording()
+    } else if (wheelClearTimer.value === undefined) {
+      pendingModifier = ''
+      wheelClearTimer.value = window.setTimeout(() => {
+        wheelDraft.key = ''
+        stopWheelRecording()
+        setNotice('idle', '轮盘快捷键待移除', '保存后生效，快捷喊话预设将保留。')
+      }, 1000)
+    }
+    return
+  }
+  if (wheelClearTimer.value !== undefined) return
   if (event.type === 'keyup') {
     if (event.code !== pendingModifier || !pendingModifier) return
     wheelDraft.key = pendingModifier
-    recordingWheel.value = false
+    stopWheelRecording()
     return
   }
   pendingModifier = ''
-  if (event.code === 'Escape') {
-    recordingWheel.value = false
-    return
-  }
   const singleModifier = (event.key === 'Shift' && !event.ctrlKey) ||
     (event.key === 'Control' && !event.shiftKey)
   if (singleModifier && !event.altKey && !event.metaKey) {
@@ -1606,7 +1624,7 @@ function loadWheel() {
       const value = Number(saved[name] ?? (name === 'sensitivity' ? localStorage.getItem(QUICK_SHOUT_WHEEL_SENSITIVITY_KEY) : undefined))
       if (value >= min && value <= max) wheelOptions[name] = value
     }
-    if (validWheelKey(saved.key)) wheelOptions.key = saved.key
+    if (saved.key === '' || validWheelKey(saved.key)) wheelOptions.key = saved.key
   } catch { /* use defaults */ }
   Object.assign(wheelDraft, wheelOptions)
 }
@@ -1618,8 +1636,8 @@ async function syncWheel() {
 async function saveWheel() {
   const reserved = [restoreHotkey.accelerator.value, captureHotkey.accelerator.value,
     ...settingsDraft.quickShouts.map(item => item.hotkey), ...settingsDraft.stratagemMacros.map(item => item.hotkey)]
-  if (wheelDraft.key.split('+').pop() === settingsDraft.overlayChatKey ||
-      reserved.some(key => formatHotkeyLabel(key).toLowerCase() === keyLabel(wheelDraft.key).toLowerCase())) {
+  if (wheelDraft.key && (wheelDraft.key.split('+').pop() === settingsDraft.overlayChatKey ||
+      reserved.some(key => formatHotkeyLabel(key).toLowerCase() === keyLabel(wheelDraft.key).toLowerCase()))) {
     setErrorTextNotice('按键冲突', '轮盘键与聊天键或其他快捷键冲突，请重新录制。')
     return
   }
@@ -1628,7 +1646,9 @@ async function saveWheel() {
   try {
     await syncWheel()
     localStorage.setItem('hd2cn.wheel', JSON.stringify(wheelOptions))
-    setNotice('success', '轮盘已保存', '在游戏中按住 ' + keyLabel(wheelOptions.key) + ' 打开轮盘')
+    setNotice('success', '轮盘已保存', wheelOptions.key
+      ? '在游戏中按住 ' + keyLabel(wheelOptions.key) + ' 打开轮盘'
+      : '轮盘快捷键已移除，快捷喊话预设已保留。')
   } catch (error) { setErrorNotice('轮盘设置失败', error) }
 }
 
@@ -2379,6 +2399,7 @@ function onKeyup(event: KeyboardEvent): void {
 }
 
 function showView(view: AppView): void {
+  stopWheelRecording()
   activeView.value = view
   if (view === 'compose') focusInput()
 }
@@ -2439,6 +2460,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  stopWheelRecording()
   window.clearInterval(probeTimer)
   captureToken.value += 1
   for (const unlisten of unlisteners.splice(0)) unlisten()
@@ -2496,7 +2518,8 @@ onUnmounted(() => {
             <section class="quick-shout-panel" aria-labelledby="quick-shout-heading">
               <div class="subsection-heading">
                 <div><p class="eyebrow">QUICK COMMS</p><h3 id="quick-shout-heading">一键喊话</h3></div>
-                <span>按住 {{ keyLabel(wheelOptions.key) }} 打开轮盘</span>
+                <span v-if="wheelOptions.key">按住 {{ keyLabel(wheelOptions.key) }} 打开轮盘</span>
+                <span v-else>轮盘快捷键未绑定</span>
               </div>
               <div v-if="savedSettings.quickShouts.length" class="quick-shout-grid">
                 <button
@@ -2747,14 +2770,14 @@ onUnmounted(() => {
                 <div class="wheel-binding">
                   <span>轮盘快捷键</span>
                   <button type="button" class="secondary-button" :disabled="anyBusy" :aria-pressed="recordingWheel"
-                    @click="pendingModifier = ''; recordingWheel = !recordingWheel" @blur="recordingWheel = false"
+                    @click="recordingWheel ? stopWheelRecording() : recordingWheel = true" @blur="stopWheelRecording"
                     @keydown="recordWheelKey" @keyup="recordWheelKey">
-                    {{ recordingWheel ? '请按快捷键…' : keyLabel(wheelDraft.key) + ' · 录制' }}
+                    {{ wheelClearTimer !== undefined ? '按住 Esc 清除…' : recordingWheel ? '请按快捷键…' : (keyLabel(wheelDraft.key) || '未绑定') + ' · 录制' }}
                   </button>
                 </div>
                 <button class="ghost-button" @click="Object.assign(wheelDraft, defaults)">恢复默认外观与按键</button>
               </div>
-              <p class="setting-help">点击录制后按下并松开单键（支持左右 Ctrl、Shift），或按组合键（如 Ctrl+Q、Alt+Shift+F），按 Esc 取消录制。长按呼出，松开主键发送。</p>
+              <p class="setting-help">点击录制后按单键或组合键。短按 Esc 取消录制，长按 Esc 1 秒清除绑定，保存后生效。游戏中长按呼出，松开主键发送。</p>
               <div class="wheel-controls">
                 <label v-for="[name,title,min,max,step,unit] in controls" :key="name">
                   <span class="delay-setting-label">{{ title }} <output>{{ wheelDraft[name] }}{{ unit }}</output></span>
