@@ -53,17 +53,40 @@
         "skipTaskbar": true,
         "shadow": false,
         "closable": false
+      },
+      {
+        "label": "quick-shout-wheel",
+        "title": "HD2CN 快捷喊话",
+        "url": "index.html?quick-shout-wheel",
+        "width": 520,
+        "height": 520,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "visible": false,
+        "focus": false,
+        "focusable": false,
+        "skipTaskbar": true,
+        "shadow": false,
+        "closable": false
       }
     ],
     "security": {
       "csp": "default-src 'self'; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost",
-      "capabilities": ["main"]
+      "capabilities": [
+        "main"
+      ]
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
-    "resources": ["必看说明.txt"],
+    "targets": [
+      "nsis"
+    ],
+    "resources": [
+      "必看说明.txt"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -74,7 +97,10 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["SimpChinese", "English"],
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
         "displayLanguageSelector": false
       }
     }

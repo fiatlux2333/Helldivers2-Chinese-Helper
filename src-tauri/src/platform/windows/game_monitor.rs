@@ -378,10 +378,14 @@ impl ChatTriggerSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum ChatTriggerSignal {
     Prepare(ChatTriggerSource),
     Show(ChatTriggerSource),
+    // The wheel hook queues these so the low-level keyboard callback never
+    // waits for Tauri IPC or window creation.
+    QuickShoutWheelOpen(GameForegroundEvent),
+    QuickShoutWheelClose,
     // Escape side effects (foreground re-check, log, Tauri event) run on this
     // worker thread: the hook must not touch disk or IPC, or a stall past
     // LowLevelHooksTimeout gets the hook silently removed by Windows and no
@@ -390,6 +394,7 @@ enum ChatTriggerSignal {
 }
 
 static CHAT_TRIGGER_TX: OnceLock<mpsc::Sender<ChatTriggerSignal>> = OnceLock::new();
+static QUICK_SHOUT_WHEEL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TITLE_KEYWORD: OnceLock<String> = OnceLock::new();
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 
@@ -421,13 +426,25 @@ pub enum ForegroundState {
 pub fn start(app: tauri::AppHandle, title_keyword: String) {
     let _ = APP_HANDLE.set(app.clone());
     let _ = TITLE_KEYWORD.set(title_keyword);
+    crate::platform::windows::raw_mouse::start(app.clone());
     let (chat_tx, chat_rx) = mpsc::channel();
     let _ = CHAT_TRIGGER_TX.set(chat_tx);
 
     let chat_app = app.clone();
     thread::spawn(move || {
         while let Ok(signal) = chat_rx.recv() {
-            if let ChatTriggerSignal::Escape(source) = signal {
+            match signal.clone() {
+                ChatTriggerSignal::QuickShoutWheelOpen(snapshot) => {
+                    let _ = chat_app.emit("quick-shout-wheel-open", snapshot);
+                    continue;
+                }
+                ChatTriggerSignal::QuickShoutWheelClose => {
+                    let _ = chat_app.emit("quick-shout-wheel-close", ());
+                    continue;
+                }
+                _ => {}
+            }
+            if let ChatTriggerSignal::Escape(source) = signal.clone() {
                 let snapshot = foreground_snapshot();
                 if snapshot.state == ForegroundState::Game {
                     // The sidebar session is ending: buffered keys would never
@@ -445,7 +462,9 @@ pub fn start(app: tauri::AppHandle, title_keyword: String) {
             let (is_prepare, source) = match signal {
                 ChatTriggerSignal::Prepare(source) => (true, source),
                 ChatTriggerSignal::Show(source) => (false, source),
-                ChatTriggerSignal::Escape(_) => continue,
+                ChatTriggerSignal::Escape(_)
+                | ChatTriggerSignal::QuickShoutWheelOpen(_)
+                | ChatTriggerSignal::QuickShoutWheelClose => continue,
             };
             if is_prepare {
                 let snapshot = foreground_snapshot();
@@ -787,6 +806,31 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 HookEventSource::RemoteInjected => ChatTriggerSource::RemoteInjected,
                 HookEventSource::Physical => ChatTriggerSource::Physical,
             };
+
+        let message = wparam.0 as u32;
+        let shift_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+        let shift_up = message == WM_KEYUP || message == WM_SYSKEYUP;
+        if event.vkCode == 0xA1 && !event.flags.contains(LLKHF_INJECTED) {
+            if shift_down && QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire) {
+                return LRESULT(1);
+            }
+            if shift_down && foreground_snapshot().state == ForegroundState::Game {
+                if QUICK_SHOUT_WHEEL_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    crate::platform::windows::raw_mouse::set_active(true);
+                    if let Some(sender) = CHAT_TRIGGER_TX.get() {
+                        let _ = sender.send(ChatTriggerSignal::QuickShoutWheelOpen(foreground_snapshot()));
+                    }
+                }
+                return LRESULT(1);
+            }
+            if shift_up && QUICK_SHOUT_WHEEL_ACTIVE.swap(false, Ordering::AcqRel) {
+                crate::platform::windows::raw_mouse::set_active(false);
+                if let Some(sender) = CHAT_TRIGGER_TX.get() {
+                    let _ = sender.send(ChatTriggerSignal::QuickShoutWheelClose);
+                }
+                return LRESULT(1);
+            }
+        }
 
         if CHAT_TRIGGER_ENABLED.load(Ordering::Acquire)
             && event.vkCode == CHAT_TRIGGER_VK.load(Ordering::Acquire)

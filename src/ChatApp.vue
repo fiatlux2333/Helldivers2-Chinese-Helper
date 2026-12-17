@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { PhysicalPosition } from '@tauri-apps/api/window'
+import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { openUrl } from '@tauri-apps/plugin-opener'
 
 import TargetDiagnosticPanel from '@/components/TargetDiagnosticPanel.vue'
@@ -1414,12 +1416,12 @@ async function expandOverlayToFull(): Promise<void> {
   focusInput()
 }
 
-async function runQuickShout(shout: QuickShout, source: 'button' | 'hotkey'): Promise<void> {
+async function runQuickShout(shout: QuickShout, source: 'button' | 'hotkey' | 'wheel'): Promise<void> {
   if (isQuickShouting.value || anyBusy.value) return
   // Prefer a captured generation for button clicks, but still allow last-target /
   // foreground fallback so one-key shout works after the assistant is reopened.
   const generation = source === 'button' ? activeGeneration.value ?? undefined : undefined
-  const compactComposerWasFocused = source === 'hotkey' && gameOverlay.isComposerFocused.value
+  const compactComposerWasFocused = source !== 'button' && gameOverlay.isComposerFocused.value
   const opId = nextClientOperationId('quick-shout')
   recordStage(
     'client.quick_shout',
@@ -1511,6 +1513,29 @@ async function runQuickShout(shout: QuickShout, source: 'button' | 'hotkey'): Pr
     }
     recordStage('client.quick_shout', opId, 'finish', `succeeded=${succeeded}`)
   }
+}
+
+async function openQuickShoutWheel(foreground: GameForegroundEvent): Promise<void> {
+  if (anyBusy.value || quickShoutHotkeys.isSyncing.value) return
+  const phrases = savedSettings.quickShouts.filter((item) => item.message.trim().length > 0)
+  if (!phrases.length) {
+    setNotice('idle', '还没有快捷短语', '请先在“设置”中添加快捷喊话，再按住右 Shift 使用轮盘。')
+    return
+  }
+  const area = foreground.workArea
+  if (!area) return
+  const wheel = await WebviewWindow.getByLabel('quick-shout-wheel')
+  if (!wheel) throw new Error('快捷喊话轮盘窗口尚未创建')
+  const logicalSize = 520
+  const scale = foreground.scaleFactor ?? 1
+  const physicalSize = logicalSize * scale
+  await wheel.setIgnoreCursorEvents(true)
+  await wheel.setPosition(new PhysicalPosition(
+    Math.round(area.x + (area.width - physicalSize) / 2),
+    Math.round(area.y + (area.height - physicalSize) / 2),
+  ))
+  await emitTo('quick-shout-wheel', 'quick-shout-wheel-show', phrases)
+  await wheel.show()
 }
 
 function addQuickShout(): void {
@@ -2197,6 +2222,12 @@ onMounted(async () => {
     ocrLanguages.value = languages
     if (desktopRuntime) {
       unlisteners.push(
+        await listen<GameForegroundEvent>('quick-shout-wheel-open', (event) => {
+          void openQuickShoutWheel(event.payload).catch((error) => setErrorTextNotice('轮盘打开失败', error))
+        }),
+        await listen<QuickShout>('quick-shout-wheel-selected', (event) => {
+          void runQuickShout(event.payload, 'wheel')
+        }),
         await listen<GameForegroundEvent>('game-chat-key-physical', (event) => {
           if (event.payload.state === 'game') observePhysicalGameChatKey()
         }),
@@ -2281,7 +2312,7 @@ onUnmounted(() => {
             <section class="quick-shout-panel" aria-labelledby="quick-shout-heading">
               <div class="subsection-heading">
                 <div><p class="eyebrow">QUICK COMMS</p><h3 id="quick-shout-heading">一键喊话</h3></div>
-                <span>自动打开聊天并发送</span>
+                <span>点击发送，或按住右 Shift 打开轮盘</span>
               </div>
               <div v-if="savedSettings.quickShouts.length" class="quick-shout-grid">
                 <button

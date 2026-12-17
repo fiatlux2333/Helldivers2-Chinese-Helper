@@ -59,3 +59,5 @@ fn integrity_level() -> String {
     crate::platform::windows::integrity::current_process_level()
         .unwrap_or_else(|_| "unknown".to_owned())
 }
+
+pub mod raw_mouse;
