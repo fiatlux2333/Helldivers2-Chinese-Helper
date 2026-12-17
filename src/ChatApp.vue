@@ -2426,7 +2426,7 @@ onUnmounted(() => {
           <button :class="{ active: activeView === 'compose' }" type="button" @click="showView('compose')">发言</button>
           <button :class="{ active: activeView === 'translate' }" type="button" @click="showView('translate')">聊天翻译</button>
           <button :class="{ active: activeView === 'stratagem' }" type="button" @click="showView('stratagem')">战备</button>
-          <button :class="{ active: activeView === 'wheel' }" type="button" @click="showView('wheel')">轮盘</button>
+          <button :class="{ active: activeView === 'wheel' }" type="button" @click="showView('wheel')">轮盘&amp;快捷键</button>
           <button :class="{ active: activeView === 'settings' }" type="button" @click="showView('settings')">设置</button>
         </nav>
         <label class="overlay-mode-toggle" title="切换中文输入位置">
@@ -2826,6 +2826,7 @@ onUnmounted(() => {
 .workspace { width: min(100%, 1180px); }
 .app-header { flex-wrap: wrap; }
 .view-tabs { display: flex; gap: 4px; margin-left: auto; padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: #121510; }
+.view-tabs button { white-space: nowrap; }
 .view-tabs button, .segmented-control button { min-height: 34px; padding: 0 13px; border: 0; border-radius: 5px; background: transparent; color: var(--text-muted); cursor: pointer; font-weight: 700; font-size: 12px; }
 .view-tabs button.active, .segmented-control button[aria-pressed='true'] { background: var(--surface-raised); color: var(--accent); }
 .update-banner { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 20px; border-top: 1px solid rgba(230, 200, 76, .35); border-bottom: 1px solid rgba(230, 200, 76, .35); background: rgba(230, 200, 76, .08); }

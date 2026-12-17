@@ -412,10 +412,82 @@ pub fn configure_wheel(key: String) -> Result<(), String> {
     Ok(())
 }
 
+// Only the virtual cursor moves. Raw Input still delivers relative mouse counts.
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClipCursor, GetWindowRect};
+
+struct WheelClip {
+    previous: RECT,
+    center: RECT,
+    overlay: isize,
+    game: isize,
+    id: u32,
+}
+static WHEEL_CLIP: Mutex<Option<WheelClip>> = Mutex::new(None);
+static CLIP_ID: AtomicU32 = AtomicU32::new(0);
+
+fn release_clip(slot: &mut Option<WheelClip>) {
+    let Some(clip) = slot.take() else { return };
+    let mut current = RECT::default();
+    unsafe {
+        // Never overwrite a newer constraint installed by another window.
+        if GetClipCursor(&mut current).is_ok() && current == clip.center {
+            let fg = GetForegroundWindow().0 as isize;
+            if fg == clip.game || fg == clip.overlay {
+                let _ = ClipCursor(Some(&clip.previous));
+            } else {
+                let _ = ClipCursor(None);
+            }
+        }
+    }
+}
+
+fn pin_wheel_cursor(overlay: HWND, game: HWND) {
+    let Ok(mut slot) = WHEEL_CLIP.lock() else { return };
+    release_clip(&mut slot);
+    let mut bounds = RECT::default();
+    let mut previous = RECT::default();
+    let fg = unsafe { GetForegroundWindow() };
+    if (fg != overlay && fg != game) || !QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire)
+        || unsafe { GetWindowRect(overlay, &mut bounds) }.is_err()
+        || unsafe { GetClipCursor(&mut previous) }.is_err()
+    {
+        return;
+    }
+    let x = bounds.left + (bounds.right - bounds.left) / 2;
+    let y = bounds.top + (bounds.bottom - bounds.top) / 2;
+    let center = RECT { left: x, top: y, right: x + 1, bottom: y + 1 };
+    if unsafe { ClipCursor(Some(&center)) }.is_err() {
+        return;
+    }
+    let id = CLIP_ID.fetch_add(1, Ordering::Relaxed);
+    *slot = Some(WheelClip {
+        previous, center, overlay: overlay.0 as isize, game: game.0 as isize, id,
+    });
+    // Release even if the webview stalls, loses focus or disappears.
+    let watcher = thread::Builder::new().spawn(move || loop {
+        thread::sleep(Duration::from_millis(16));
+        let Ok(mut slot) = WHEEL_CLIP.lock() else { break };
+        let Some(clip) = slot.as_ref() else { break };
+        if clip.id != id { break; }
+        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        if !QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire)
+            || (fg != clip.overlay && fg != clip.game)
+            || !unsafe { IsWindowVisible(HWND(clip.overlay as _)).as_bool() }
+        {
+            release_clip(&mut slot);
+            break;
+        }
+    });
+    if watcher.is_err() { release_clip(&mut slot); }
+}
+
 #[tauri::command]
 pub async fn wheel_focus(app: tauri::AppHandle, restore: bool) -> Result<(), String> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SetCursorPos, SetForegroundWindow};
-    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    if restore {
+        if let Ok(mut slot) = WHEEL_CLIP.lock() { release_clip(&mut slot); }
+    }
     super::raw_mouse::set_mouse_ready(false);
     let wheel = app.get_webview_window("quick-shout-wheel").ok_or("轮盘窗口不存在")?;
     let overlay = wheel.hwnd().map_err(|e| e.to_string())?.0;
@@ -430,22 +502,13 @@ pub async fn wheel_focus(app: tauri::AppHandle, restore: bool) -> Result<(), Str
     }
     // The main window calls this command only after the wheel is shown.
     if !restore {
+        pin_wheel_cursor(HWND(overlay), HWND(game));
         super::raw_mouse::set_mouse_ready(true);
     }
     // A cross-thread activation can complete after SetForegroundWindow returns.
     for _ in 0..15 {
         let foreground = unsafe { GetForegroundWindow() }.0;
         if foreground == target {
-            if !restore && QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire) {
-                let mut rect = RECT::default();
-                if unsafe { GetWindowRect(HWND(overlay), &mut rect) }.is_ok()
-                    && unsafe { GetForegroundWindow() }.0 == overlay
-                {
-                    let x = rect.left + (rect.right - rect.left) / 2;
-                    let y = rect.top + (rect.bottom - rect.top) / 2;
-                    let _ = unsafe { SetCursorPos(x, y) };
-                }
-            }
             return Ok(());
         }
         if !foreground.is_null() && foreground != game && foreground != overlay {
