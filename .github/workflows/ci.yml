@@ -126,12 +126,3 @@ jobs:
 
       - name: Build Tauri application
         run: pnpm exec tauri build --debug
-
-      - name: Upload Windows executable
-        if: github.ref == 'refs/heads/feature/quick-shout-wheel'
-        uses: actions/upload-artifact@v4
-        with:
-          name: quick-shout-wheel-windows-x64
-          path: src-tauri/target/debug/helldivers2-cn-helper.exe
-          if-no-files-found: error
-          retention-days: 7
