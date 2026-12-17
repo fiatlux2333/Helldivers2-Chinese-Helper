@@ -815,10 +815,14 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 return LRESULT(1);
             }
             if shift_down && foreground_snapshot().state == ForegroundState::Game {
-                if QUICK_SHOUT_WHEEL_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                if QUICK_SHOUT_WHEEL_ACTIVE
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
                     crate::platform::windows::raw_mouse::set_active(true);
                     if let Some(sender) = CHAT_TRIGGER_TX.get() {
-                        let _ = sender.send(ChatTriggerSignal::QuickShoutWheelOpen(foreground_snapshot()));
+                        let _ = sender
+                            .send(ChatTriggerSignal::QuickShoutWheelOpen(foreground_snapshot()));
                     }
                 }
                 return LRESULT(1);

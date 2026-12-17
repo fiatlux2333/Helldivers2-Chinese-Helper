@@ -1,8 +1,8 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use serde::Serialize;
@@ -115,7 +115,13 @@ unsafe extern "system" {
         param: *mut c_void,
     ) -> Hwnd;
     fn RegisterRawInputDevices(devices: *const RawInputDevice, count: u32, size: u32) -> i32;
-    fn GetRawInputData(raw: Hwnd, command: u32, data: *mut c_void, size: *mut u32, header_size: u32) -> u32;
+    fn GetRawInputData(
+        raw: Hwnd,
+        command: u32,
+        data: *mut c_void,
+        size: *mut u32,
+        header_size: u32,
+    ) -> u32;
     fn GetMessageW(message: *mut Message, window: Hwnd, min: u32, max: u32) -> i32;
     fn TranslateMessage(message: *const Message) -> i32;
     fn DispatchMessageW(message: *const Message) -> isize;
@@ -168,7 +174,12 @@ fn run_message_window() {
             eprintln!("[hd2cn][quick_shout_wheel] CreateWindowExW failed");
             return;
         }
-        let device = RawInputDevice { usage_page: 0x01, usage: 0x02, flags: RIDEV_INPUTSINK, target: window };
+        let device = RawInputDevice {
+            usage_page: 0x01,
+            usage: 0x02,
+            flags: RIDEV_INPUTSINK,
+            target: window,
+        };
         if RegisterRawInputDevices(&device, 1, size_of::<RawInputDevice>() as u32) == 0 {
             eprintln!("[hd2cn][quick_shout_wheel] RegisterRawInputDevices failed");
             return;
@@ -189,25 +200,46 @@ fn run_message_window() {
     }
 }
 
-unsafe extern "system" fn window_proc(window: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize {
+unsafe extern "system" fn window_proc(
+    window: Hwnd,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
     if message == WM_INPUT {
         if ACTIVE.load(Ordering::Acquire) {
             let mut storage = [0u64; 8];
             let mut bytes = size_of::<[u64; 8]>() as u32;
             let header_size = size_of::<RawInputHeader>() as u32;
             let read = unsafe {
-                GetRawInputData(lparam as Hwnd, RID_INPUT, storage.as_mut_ptr().cast(), &mut bytes, header_size)
+                GetRawInputData(
+                    lparam as Hwnd,
+                    RID_INPUT,
+                    storage.as_mut_ptr().cast(),
+                    &mut bytes,
+                    header_size,
+                )
             };
             if read != u32::MAX && read >= (header_size + size_of::<RawMouse>() as u32) {
                 let header = unsafe { &*(storage.as_ptr().cast::<RawInputHeader>()) };
                 if header.kind == 0 {
                     let mouse = unsafe {
-                        &*(storage.as_ptr().cast::<u8>().add(header_size as usize).cast::<RawMouse>())
+                        &*(storage
+                            .as_ptr()
+                            .cast::<u8>()
+                            .add(header_size as usize)
+                            .cast::<RawMouse>())
                     };
                     // Ignore absolute/tablet packets; relative mouse counts keep working while HD2 pins the cursor.
                     if mouse.flags & 0x0001 == 0 && (mouse.last_x != 0 || mouse.last_y != 0) {
                         if let Some(app) = APP.get() {
-                            let _ = app.emit("quick-shout-wheel-mouse-delta", MouseDelta { dx: mouse.last_x, dy: mouse.last_y });
+                            let _ = app.emit(
+                                "quick-shout-wheel-mouse-delta",
+                                MouseDelta {
+                                    dx: mouse.last_x,
+                                    dy: mouse.last_y,
+                                },
+                            );
                         }
                     }
                 }
