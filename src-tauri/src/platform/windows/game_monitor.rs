@@ -394,6 +394,44 @@ enum ChatTriggerSignal {
 }
 
 static CHAT_TRIGGER_TX: OnceLock<mpsc::Sender<ChatTriggerSignal>> = OnceLock::new();
+static WHEEL_KEY: AtomicU32 = AtomicU32::new(0);
+static GAME_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[tauri::command]
+pub fn configure_wheel(key: String) -> Result<(), String> {
+    let vk = match key.as_str() {
+        "" => 0,
+        "ShiftRight" => 0xA1,
+        "ShiftLeft" => 0xA0,
+        code => virtual_key_for_code(code).ok_or("不支持这个按键")?,
+    };
+    if vk != 0 && vk == CHAT_TRIGGER_VK.load(Ordering::Acquire) {
+        return Err("轮盘键与聊天键冲突".into());
+    }
+    WHEEL_KEY.store(vk, Ordering::Release);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn wheel_focus(app: tauri::AppHandle, restore: bool) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    let wheel = app.get_webview_window("quick-shout-wheel").ok_or("轮盘窗口不存在")?;
+    let overlay = wheel.hwnd().map_err(|e| e.to_string())?.0;
+    let game = GAME_WINDOW.load(Ordering::Acquire) as *mut std::ffi::c_void;
+    let current = unsafe { GetForegroundWindow() }.0;
+    if game.is_null() || (current != game && current != overlay) {
+        return Err("前台已改变，已取消喊话".into());
+    }
+    let target = if restore { game } else { overlay };
+    if current != target {
+        unsafe { let _ = SetForegroundWindow(windows::Win32::Foundation::HWND(target)); }
+    }
+    if unsafe { GetForegroundWindow() }.0 != target {
+        return Err("切换焦点失败，已取消喊话".into());
+    }
+    Ok(())
+}
+
 static QUICK_SHOUT_WHEEL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TITLE_KEYWORD: OnceLock<String> = OnceLock::new();
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
@@ -810,7 +848,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         let message = wparam.0 as u32;
         let shift_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
         let shift_up = message == WM_KEYUP || message == WM_SYSKEYUP;
-        if event.vkCode == 0xA1 && !event.flags.contains(LLKHF_INJECTED) {
+        if event.vkCode == WHEEL_KEY.load(Ordering::Acquire) && event.vkCode != 0 && !event.flags.contains(LLKHF_INJECTED) {
             if shift_down && QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire) {
                 return LRESULT(1);
             }
@@ -819,6 +857,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
+                    GAME_WINDOW.store(unsafe { GetForegroundWindow() }.0 as isize, Ordering::Release);
                     crate::platform::windows::raw_mouse::set_active(true);
                     if let Some(sender) = CHAT_TRIGGER_TX.get() {
                         let _ = sender

@@ -99,6 +99,8 @@ pub fn run() {
             commands::save_translation_settings,
             commands::test_translation_api,
             commands::translate_outgoing_text,
+            platform::windows::game_monitor::configure_wheel,
+            platform::windows::game_monitor::wheel_focus,
             commands::send_quick_shout,
             commands::handoff_gameplay_input,
             commands::send_stratagem_macro,

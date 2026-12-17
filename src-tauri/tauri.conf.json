@@ -66,7 +66,7 @@
         "alwaysOnTop": true,
         "visible": false,
         "focus": false,
-        "focusable": false,
+        "focusable": true,
         "skipTaskbar": true,
         "shadow": false,
         "closable": false
