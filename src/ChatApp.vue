@@ -1562,21 +1562,26 @@ async function finishWheel() {
     quickShoutWheelClosePending.value = true
     return
   }
-  if (wheelFinishing) return
+  if (wheelFinishing || !wheelShown) return
   wheelFinishing = true
+  wheelShown = false
   let send = false
   try {
-    if (wheelShown) {
+    try {
       await invoke('wheel_focus', { restore: true })
       send = !wheelCancelled
+    } catch (error) {
+      if (!wheelCancelled) setErrorNotice('轮盘未能返回游戏', error)
     }
-  } catch { send = false }
-  finally {
-    wheelShown = false
-    const wheel = await WebviewWindow.getByLabel('quick-shout-wheel')
-    await wheel?.hide()
-    try { await emitTo('quick-shout-wheel', 'quick-shout-wheel-finish', send) }
-    finally { wheelFinishing = false }
+    // Resolve the selection while the webview is still running.
+    try {
+      await emitTo('quick-shout-wheel', 'quick-shout-wheel-finish', send)
+    } finally {
+      const wheel = await WebviewWindow.getByLabel('quick-shout-wheel')
+      await wheel?.hide()
+    }
+  } finally {
+    wheelFinishing = false
   }
 }
 

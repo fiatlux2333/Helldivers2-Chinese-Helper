@@ -413,7 +413,7 @@ pub fn configure_wheel(key: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn wheel_focus(app: tauri::AppHandle, restore: bool) -> Result<(), String> {
+pub async fn wheel_focus(app: tauri::AppHandle, restore: bool) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
     let wheel = app.get_webview_window("quick-shout-wheel").ok_or("轮盘窗口不存在")?;
     let overlay = wheel.hwnd().map_err(|e| e.to_string())?.0;
@@ -430,6 +430,19 @@ pub fn wheel_focus(app: tauri::AppHandle, restore: bool) -> Result<(), String> {
         return Err("切换焦点失败，已取消喊话".into());
     }
     Ok(())
+}
+
+pub(super) fn release_wheel(vk: u32) -> bool {
+    if vk == 0 || vk != WHEEL_KEY.load(Ordering::Acquire)
+        || !QUICK_SHOUT_WHEEL_ACTIVE.swap(false, Ordering::AcqRel)
+    {
+        return false;
+    }
+    super::raw_mouse::set_active(false);
+    if let Some(sender) = CHAT_TRIGGER_TX.get() {
+        let _ = sender.send(ChatTriggerSignal::QuickShoutWheelClose);
+    }
+    true
 }
 
 static QUICK_SHOUT_WHEEL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -866,11 +879,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 }
                 return LRESULT(1);
             }
-            if shift_up && QUICK_SHOUT_WHEEL_ACTIVE.swap(false, Ordering::AcqRel) {
-                crate::platform::windows::raw_mouse::set_active(false);
-                if let Some(sender) = CHAT_TRIGGER_TX.get() {
-                    let _ = sender.send(ChatTriggerSignal::QuickShoutWheelClose);
-                }
+            if shift_up && release_wheel(event.vkCode) {
                 return LRESULT(1);
             }
         }

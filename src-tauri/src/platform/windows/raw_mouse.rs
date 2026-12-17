@@ -54,6 +54,16 @@ struct RawInputHeader {
 }
 
 #[repr(C)]
+struct RawKeyboard {
+    scan: u16,
+    flags: u16,
+    reserved: u16,
+    vk: u16,
+    message: u32,
+    extra: u32,
+}
+
+#[repr(C)]
 struct RawMouse {
     flags: u16,
     padding: u16,
@@ -184,6 +194,11 @@ fn run_message_window() {
             eprintln!("[hd2cn][quick_shout_wheel] RegisterRawInputDevices failed");
             return;
         }
+        // Keep mouse support even if the optional key-release fallback fails.
+        let keyboard = RawInputDevice { usage: 0x06, ..device };
+        if RegisterRawInputDevices(&keyboard, 1, size_of::<RawInputDevice>() as u32) == 0 {
+            eprintln!("[hd2cn] Wheel keyboard fallback unavailable");
+        }
         let mut message = Message {
             hwnd: null_mut(),
             message: 0,
@@ -220,9 +235,22 @@ unsafe extern "system" fn window_proc(
                     header_size,
                 )
             };
-            if read != u32::MAX && read >= (header_size + size_of::<RawMouse>() as u32) {
+            if read != u32::MAX && read >= header_size {
                 let header = unsafe { &*(storage.as_ptr().cast::<RawInputHeader>()) };
-                if header.kind == 0 {
+                if header.kind == 1 && read >= header_size + size_of::<RawKeyboard>() as u32 {
+                    let key = unsafe {
+                        &*storage.as_ptr().cast::<u8>().add(header_size as usize).cast::<RawKeyboard>()
+                    };
+                    if key.flags & 1 != 0 {
+                        let vk = match (key.vk, key.scan) {
+                            (0x10, 0x36) => 0xA1,
+                            (0x10, 0x2A) => 0xA0,
+                            _ => u32::from(key.vk),
+                        };
+                        super::game_monitor::release_wheel(vk);
+                    }
+                }
+                if header.kind == 0 && read >= header_size + size_of::<RawMouse>() as u32 {
                     let mouse = unsafe {
                         &*(storage
                             .as_ptr()
@@ -233,7 +261,8 @@ unsafe extern "system" fn window_proc(
                     // Ignore absolute/tablet packets; relative mouse counts keep working while HD2 pins the cursor.
                     if mouse.flags & 0x0001 == 0 && (mouse.last_x != 0 || mouse.last_y != 0) {
                         if let Some(app) = APP.get() {
-                            let _ = app.emit(
+                            let _ = app.emit_to(
+                                "quick-shout-wheel",
                                 "quick-shout-wheel-mouse-delta",
                                 MouseDelta {
                                     dx: mouse.last_x,
