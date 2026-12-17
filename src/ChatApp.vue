@@ -158,6 +158,19 @@ function stopWheelRecording() {
   recordingWheel.value = false
 }
 
+function recordWheelMouse(event: MouseEvent) {
+  if (!recordingWheel.value) {
+    if (event.type === 'click') recordingWheel.value = true
+    return
+  }
+  if (event.type === 'mousedown' && event.button === 0) return
+  event.preventDefault()
+  if (wheelClearTimer.value !== undefined || (event.type === 'click' && !event.detail)) return
+  const binding = wheelBinding(event)
+  if (binding) wheelDraft.key = binding
+  stopWheelRecording()
+}
+
 function recordWheelKey(event: KeyboardEvent) {
   if (!recordingWheel.value) return
   event.preventDefault()
@@ -193,7 +206,7 @@ function recordWheelKey(event: KeyboardEvent) {
   if (['Control', 'Alt', 'Meta'].includes(event.key)) return
   const binding = wheelBinding(event)
   if (binding) wheelDraft.key = binding
-  else setErrorTextNotice('无法录制', '请使用字母、数字、F1–F12、空格、Tab 或标点键，可搭配 Ctrl、Alt、Shift。')
+  else setErrorTextNotice('无法录制', '请使用字母、数字、小键盘数字、F1–F24、空格、Tab 或标点键，可搭配 Ctrl、Alt、Shift。')
   recordingWheel.value = false
 }
 let wheelShown = false
@@ -2770,14 +2783,16 @@ onUnmounted(() => {
                 <div class="wheel-binding">
                   <span>轮盘快捷键</span>
                   <button type="button" class="secondary-button" :disabled="anyBusy" :aria-pressed="recordingWheel"
-                    @click="recordingWheel ? stopWheelRecording() : recordingWheel = true" @blur="stopWheelRecording"
+                    @click="recordWheelMouse" @mousedown="recordWheelMouse" @blur="stopWheelRecording"
+                    @contextmenu.prevent @auxclick.prevent @mouseup.prevent
                     @keydown="recordWheelKey" @keyup="recordWheelKey">
                     {{ wheelClearTimer !== undefined ? '按住 Esc 清除…' : recordingWheel ? '请按快捷键…' : (keyLabel(wheelDraft.key) || '未绑定') + ' · 录制' }}
                   </button>
                 </div>
                 <button class="ghost-button" @click="Object.assign(wheelDraft, defaults)">恢复默认外观与按键</button>
               </div>
-              <p class="setting-help">点击录制后按单键或组合键。短按 Esc 取消录制，长按 Esc 1 秒清除绑定，保存后生效。游戏中长按呼出，松开主键发送。</p>
+              <p class="setting-help">点击录制后按键，或在录制按钮上按鼠标左键、中键、右键或侧键，可搭配 Ctrl、Alt、Shift。短按 Esc 取消，长按 Esc 1 秒清除，保存后生效。</p>
+              <p class="setting-help">额外侧键若无法识别，请在鼠标驱动中将它映射为 F13–F24 或小键盘数字，再按侧键录制。请选择随按随放的单键映射。</p>
               <div class="wheel-controls">
                 <label v-for="[name,title,min,max,step,unit] in controls" :key="name">
                   <span class="delay-setting-label">{{ title }} <output>{{ wheelDraft[name] }}{{ unit }}</output></span>

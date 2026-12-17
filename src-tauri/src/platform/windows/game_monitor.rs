@@ -433,6 +433,15 @@ pub fn configure_wheel(key: String) -> Result<(), String> {
         "ShiftLeft" => 0xA0,
         "ControlLeft" => 0xA2,
         "ControlRight" => 0xA3,
+        "Mouse0" => 0x01,
+        "Mouse1" => 0x04,
+        "Mouse2" => 0x02,
+        "Mouse3" => 0x05,
+        "Mouse4" => 0x06,
+        code if code.starts_with('F') => code[1..].parse::<u32>().ok()
+            .filter(|n| (1..=24).contains(n)).map(|n| 0x6F + n).ok_or("不支持这个功能键")?,
+        code if code.starts_with("Numpad") && code.len() == 7 => code[6..].parse::<u32>().ok()
+            .filter(|n| *n <= 9).map(|n| 0x60 + n).ok_or("不支持这个小键盘按键")?,
         code => virtual_key_for_code(code).ok_or("不支持这个按键")?,
     };
     if vk != 0 && vk == CHAT_TRIGGER_VK.load(Ordering::Acquire) {
@@ -982,6 +991,12 @@ fn run_keyboard_hook(app: tauri::AppHandle) {
         }
     };
 
+    let mouse = unsafe {
+        SetWindowsHookExW(windows::Win32::UI::WindowsAndMessaging::WH_MOUSE_LL, Some(wheel_mouse_hook), None, 0)
+    };
+    if let Err(error) = &mouse {
+        append_runtime_log(&app, "wheel.mouse_hook_failed", error.to_string());
+    }
     let mut message = MSG::default();
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
         unsafe {
@@ -989,7 +1004,52 @@ fn run_keyboard_hook(app: tauri::AppHandle) {
             DispatchMessageW(&message);
         }
     }
+    if let Ok(mouse) = mouse { let _ = unsafe { UnhookWindowsHookEx(mouse) }; }
     let _ = unsafe { UnhookWindowsHookEx(hook) };
+}
+
+fn press_wheel(binding: u32) -> bool {
+    if QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire) { return true; }
+    if !wheel_modifiers_match(binding) { return false; }
+    let snapshot = foreground_snapshot();
+    if snapshot.state != ForegroundState::Game { return false; }
+    if !QUICK_SHOUT_WHEEL_ACTIVE.swap(true, Ordering::AcqRel) {
+        GAME_WINDOW.store(unsafe { GetForegroundWindow() }.0 as isize, Ordering::Release);
+        super::raw_mouse::set_active(true);
+        if let Some(sender) = CHAT_TRIGGER_TX.get() {
+            let _ = sender.send(ChatTriggerSignal::QuickShoutWheelOpen(snapshot));
+        }
+    }
+    true
+}
+
+unsafe extern "system" fn wheel_mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    };
+    let binding = WHEEL_KEY.load(Ordering::Acquire);
+    let button = binding & 0xff;
+    if code >= 0 && matches!(button, 1 | 2 | 4..=6) {
+        let msg = wparam.0 as u32;
+        let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        let vk = match msg {
+            WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
+            WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
+            WM_MBUTTONDOWN | WM_MBUTTONUP => 4,
+            WM_XBUTTONDOWN | WM_XBUTTONUP => match event.mouseData >> 16 {
+                1 => 5, 2 => 6, _ => 0,
+            },
+            _ => 0,
+        };
+        if vk == button && event.flags & 1 == 0 {
+            let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN);
+            if (down && press_wheel(binding)) || (!down && release_wheel(vk)) {
+                return LRESULT(1);
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1017,22 +1077,9 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         let shift_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
         let shift_up = message == WM_KEYUP || message == WM_SYSKEYUP;
         let binding = WHEEL_KEY.load(Ordering::Acquire);
-        if event.vkCode == (binding & 0xff) && event.vkCode != 0 && !event.flags.contains(LLKHF_INJECTED) {
-            if shift_down && QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire) {
-                return LRESULT(1);
-            }
-            if shift_down && wheel_modifiers_match(binding) && foreground_snapshot().state == ForegroundState::Game {
-                if QUICK_SHOUT_WHEEL_ACTIVE
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    GAME_WINDOW.store(unsafe { GetForegroundWindow() }.0 as isize, Ordering::Release);
-                    crate::platform::windows::raw_mouse::set_active(true);
-                    if let Some(sender) = CHAT_TRIGGER_TX.get() {
-                        let _ = sender
-                            .send(ChatTriggerSignal::QuickShoutWheelOpen(foreground_snapshot()));
-                    }
-                }
+        // Mouse drivers can emit synthetic keys. Self-injected events were excluded above.
+        if event.vkCode == (binding & 0xff) && event.vkCode != 0 {
+            if shift_down && press_wheel(binding) {
                 return LRESULT(1);
             }
             if shift_up && release_wheel(event.vkCode) {
