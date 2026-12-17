@@ -21,7 +21,7 @@ type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MouseDelta {
     dx: i32,
