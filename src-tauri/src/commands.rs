@@ -2297,6 +2297,26 @@ pub fn begin_probe_session(state: tauri::State<'_, AppState>) -> Result<ProbeSes
         .map_err(|_| IpcError::new(IpcErrorCode::InternalState, "配置状态不可用"))?
         .clone();
     let diagnostic = target_diagnostic(&config)?;
+    start_target_session(state, diagnostic, false)
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn auto_probe_game(state: tauri::State<'_, AppState>) -> Result<Option<ProbeSession>, IpcError> {
+    let keyword = state.config.lock()
+        .map_err(|_| IpcError::new(IpcErrorCode::InternalState, "配置状态不可用"))?
+        .title_keyword.clone();
+    let Some(diagnostic) = crate::platform::windows::target::find_game(&keyword)
+        .map_err(|_| IpcError::new(IpcErrorCode::WindowUnavailable, "无法检测游戏窗口"))?
+    else { return Ok(None) };
+    if diagnostic.minimized || diagnostic.cloaked || !diagnostic.visible {
+        return Ok(None);
+    }
+    start_target_session(state, diagnostic, true).map(Some)
+}
+
+#[cfg(windows)]
+fn start_target_session(state: tauri::State<'_, AppState>, diagnostic: TargetDiagnostic, automatic: bool) -> Result<ProbeSession, IpcError> {
     validate_target(&diagnostic)?;
     let target = diagnostic
         .identity
@@ -2329,6 +2349,16 @@ pub fn begin_probe_session(state: tauri::State<'_, AppState>) -> Result<ProbeSes
         .session
         .lock()
         .map_err(|_| IpcError::new(IpcErrorCode::InternalState, "会话状态不可用"))?;
+    if automatic {
+        use crate::core::session::SessionPhase;
+        let current = session.snapshot();
+        if current.phase == SessionPhase::Editing && current.target.as_ref() == Some(&target) {
+            return Ok(ProbeSession { generation: current.generation, diagnostic, integrity });
+        }
+        if !matches!(current.phase, SessionPhase::Idle | SessionPhase::Editing) {
+            return Err(IpcError::new(IpcErrorCode::InvalidSession, "当前会话正在处理"));
+        }
+    }
     let generation = session.begin_probe(target.clone());
     drop(session);
     remember_target(&state, target);

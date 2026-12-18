@@ -378,10 +378,15 @@ impl ChatTriggerSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum ChatTriggerSignal {
     Prepare(ChatTriggerSource),
     Show(ChatTriggerSource),
+    // The wheel hook queues these so the low-level keyboard callback never
+    // waits for Tauri IPC or window creation.
+    QuickShoutWheelOpen(GameForegroundEvent),
+    QuickShoutWheelClose,
+    QuickShoutWheelCancel,
     // Escape side effects (foreground re-check, log, Tauri event) run on this
     // worker thread: the hook must not touch disk or IPC, or a stall past
     // LowLevelHooksTimeout gets the hook silently removed by Windows and no
@@ -390,6 +395,216 @@ enum ChatTriggerSignal {
 }
 
 static CHAT_TRIGGER_TX: OnceLock<mpsc::Sender<ChatTriggerSignal>> = OnceLock::new();
+// Store the virtual key and modifier mask together for the hook and Raw Input.
+static WHEEL_KEY: AtomicU32 = AtomicU32::new(0);
+const WHEEL_CTRL: u32 = 1 << 8;
+const WHEEL_ALT: u32 = 1 << 9;
+const WHEEL_SHIFT: u32 = 1 << 10;
+
+fn wheel_modifiers_match(binding: u32) -> bool {
+    let down = |key: i32| (unsafe { GetAsyncKeyState(key) }) < 0;
+    if down(0x5B) || down(0x5C) { return false; }
+    let mut active = 0;
+    if !matches!(binding, 0xA2 | 0xA3) && down(VK_CONTROL.0 as i32) { active |= WHEEL_CTRL; }
+    if down(VK_MENU.0 as i32) { active |= WHEEL_ALT; }
+    if !matches!(binding, 0xA0 | 0xA1) && down(VK_SHIFT.0 as i32) { active |= WHEEL_SHIFT; }
+    active == (binding & !0xff)
+}
+static GAME_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[tauri::command]
+pub fn configure_wheel(key: String) -> Result<(), String> {
+    let mut parts = key.rsplit('+');
+    let mut modifiers = 0;
+    let main = parts.next().unwrap_or_default();
+    for part in parts {
+        let mask = match part {
+            "Ctrl" => WHEEL_CTRL,
+            "Alt" => WHEEL_ALT,
+            "Shift" => WHEEL_SHIFT,
+            _ => return Err("不支持的修饰键".into()),
+        };
+        if modifiers & mask != 0 { return Err("修饰键重复".into()); }
+        modifiers |= mask;
+    }
+    let vk = match main {
+        "" => 0,
+        "ShiftRight" => 0xA1,
+        "ShiftLeft" => 0xA0,
+        "ControlLeft" => 0xA2,
+        "ControlRight" => 0xA3,
+        "Mouse0" => 0x01,
+        "Mouse1" => 0x04,
+        "Mouse2" => 0x02,
+        "Mouse3" => 0x05,
+        "Mouse4" => 0x06,
+        code if code.starts_with('F') => code[1..].parse::<u32>().ok()
+            .filter(|n| (1..=24).contains(n)).map(|n| 0x6F + n).ok_or("不支持这个功能键")?,
+        code if code.starts_with("Numpad") && code.len() == 7 => code[6..].parse::<u32>().ok()
+            .filter(|n| *n <= 9).map(|n| 0x60 + n).ok_or("不支持这个小键盘按键")?,
+        code => virtual_key_for_code(code).ok_or("不支持这个按键")?,
+    };
+    if vk != 0 && vk == CHAT_TRIGGER_VK.load(Ordering::Acquire) {
+        return Err("轮盘键与聊天键冲突".into());
+    }
+    if modifiers != 0 && matches!(vk, 0 | 0xA0..=0xA3) {
+        return Err("组合键需要一个主键".into());
+    }
+    WHEEL_KEY.store(vk | modifiers, Ordering::Release);
+    Ok(())
+}
+
+// Only the virtual cursor moves. Raw Input still delivers relative mouse counts.
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClipCursor, GetWindowRect};
+
+struct WheelClip {
+    previous: RECT,
+    center: RECT,
+    overlay: isize,
+    game: isize,
+    id: u32,
+}
+static WHEEL_CLIP: Mutex<Option<WheelClip>> = Mutex::new(None);
+static CLIP_ID: AtomicU32 = AtomicU32::new(0);
+
+fn release_clip(slot: &mut Option<WheelClip>) {
+    let Some(clip) = slot.take() else { return };
+    let mut current = RECT::default();
+    unsafe {
+        // Never overwrite a newer constraint installed by another window.
+        if GetClipCursor(&mut current).is_ok() && current == clip.center {
+            let fg = GetForegroundWindow().0 as isize;
+            if fg == clip.game || fg == clip.overlay {
+                let _ = ClipCursor(Some(&clip.previous));
+            } else {
+                let _ = ClipCursor(None);
+            }
+        }
+    }
+}
+
+fn pin_wheel_cursor(overlay: HWND, game: HWND) {
+    let Ok(mut slot) = WHEEL_CLIP.lock() else { return };
+    if slot.as_ref().is_some_and(|clip| clip.overlay == overlay.0 as isize
+        && clip.game == game.0 as isize)
+    {
+        return;
+    }
+    release_clip(&mut slot);
+    let mut bounds = RECT::default();
+    let mut previous = RECT::default();
+    let fg = unsafe { GetForegroundWindow() };
+    if (fg != overlay && fg != game) || !QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire)
+        || unsafe { GetWindowRect(overlay, &mut bounds) }.is_err()
+        || unsafe { GetClipCursor(&mut previous) }.is_err()
+    {
+        return;
+    }
+    let x = bounds.left + (bounds.right - bounds.left) / 2;
+    let y = bounds.top + (bounds.bottom - bounds.top) / 2;
+    let center = RECT { left: x, top: y, right: x + 1, bottom: y + 1 };
+    // Activation and the game can both reset ClipCursor. Retry on the watcher.
+    let _ = unsafe { ClipCursor(Some(&center)) };
+    let id = CLIP_ID.fetch_add(1, Ordering::Relaxed);
+    *slot = Some(WheelClip {
+        previous, center, overlay: overlay.0 as isize, game: game.0 as isize, id,
+    });
+    // Release even if the webview stalls, loses focus or disappears.
+    let watcher = thread::Builder::new().spawn(move || loop {
+        thread::sleep(Duration::from_millis(5));
+        let Ok(mut slot) = WHEEL_CLIP.lock() else { break };
+        let Some(clip) = slot.as_ref() else { break };
+        if clip.id != id { break; }
+        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        if !QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire)
+            || (fg != clip.overlay && fg != clip.game)
+            || !unsafe { IsWindowVisible(HWND(clip.overlay as _)).as_bool() }
+        {
+            release_clip(&mut slot);
+            break;
+        }
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+        let mut actual = RECT::default();
+        let mut pos = POINT::default();
+        unsafe {
+            if GetClipCursor(&mut actual).is_ok() && actual != clip.center
+                && GetForegroundWindow().0 as isize == fg
+                && QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire)
+            {
+                let _ = ClipCursor(Some(&clip.center));
+            }
+            if GetCursorPos(&mut pos).is_ok()
+                && (pos.x != clip.center.left || pos.y != clip.center.top)
+                && GetForegroundWindow().0 as isize == fg
+            {
+                let _ = SetCursorPos(clip.center.left, clip.center.top);
+            }
+        }
+    });
+    if watcher.is_err() { release_clip(&mut slot); }
+}
+
+#[tauri::command]
+pub async fn wheel_focus(app: tauri::AppHandle, restore: bool) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    if restore {
+        if let Ok(mut slot) = WHEEL_CLIP.lock() { release_clip(&mut slot); }
+    }
+    super::raw_mouse::set_mouse_ready(false);
+    let wheel = app.get_webview_window("quick-shout-wheel").ok_or("轮盘窗口不存在")?;
+    let overlay = wheel.hwnd().map_err(|e| e.to_string())?.0;
+    let game = GAME_WINDOW.load(Ordering::Acquire) as *mut std::ffi::c_void;
+    let current = unsafe { GetForegroundWindow() }.0;
+    if game.is_null() || (current != game && current != overlay) {
+        return Err("前台已改变，已取消喊话".into());
+    }
+    let target = if restore { game } else { overlay };
+    // Cover the activation delay too. The check after activation restarts
+    // confinement if Windows briefly reported no foreground window.
+    if !restore { pin_wheel_cursor(HWND(overlay), HWND(game)); }
+    if current != target {
+        unsafe { let _ = SetForegroundWindow(windows::Win32::Foundation::HWND(target)); }
+    }
+    // The main window calls this command only after the wheel is shown.
+    if !restore {
+        super::raw_mouse::set_mouse_ready(true);
+    }
+    // A cross-thread activation can complete after SetForegroundWindow returns.
+    for _ in 0..15 {
+        let foreground = unsafe { GetForegroundWindow() }.0;
+        if foreground == target {
+            if !restore { pin_wheel_cursor(HWND(overlay), HWND(game)); }
+            return Ok(());
+        }
+        if !foreground.is_null() && foreground != game && foreground != overlay {
+            return Err("前台已改变，已取消喊话".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Raw mouse input still works if Windows keeps the game in front.
+    if unsafe { GetForegroundWindow() }.0 == game {
+        if !restore { pin_wheel_cursor(HWND(overlay), HWND(game)); }
+        return Ok(());
+    }
+    Err("切换焦点失败，已取消喊话".into())
+}
+
+pub(super) fn release_wheel(vk: u32) -> bool {
+    if vk == 0 || vk != (WHEEL_KEY.load(Ordering::Acquire) & 0xff)
+        || !QUICK_SHOUT_WHEEL_ACTIVE.swap(false, Ordering::AcqRel)
+    {
+        return false;
+    }
+    super::raw_mouse::set_active(false);
+    if let Some(sender) = CHAT_TRIGGER_TX.get() {
+        let _ = sender.send(ChatTriggerSignal::QuickShoutWheelClose);
+    }
+    true
+}
+
+static QUICK_SHOUT_WHEEL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TITLE_KEYWORD: OnceLock<String> = OnceLock::new();
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 
@@ -421,13 +636,29 @@ pub enum ForegroundState {
 pub fn start(app: tauri::AppHandle, title_keyword: String) {
     let _ = APP_HANDLE.set(app.clone());
     let _ = TITLE_KEYWORD.set(title_keyword);
+    crate::platform::windows::raw_mouse::start(app.clone());
     let (chat_tx, chat_rx) = mpsc::channel();
     let _ = CHAT_TRIGGER_TX.set(chat_tx);
 
     let chat_app = app.clone();
     thread::spawn(move || {
         while let Ok(signal) = chat_rx.recv() {
-            if let ChatTriggerSignal::Escape(source) = signal {
+            match signal.clone() {
+                ChatTriggerSignal::QuickShoutWheelOpen(snapshot) => {
+                    let _ = chat_app.emit("quick-shout-wheel-open", snapshot);
+                    continue;
+                }
+                ChatTriggerSignal::QuickShoutWheelCancel => {
+                    let _ = chat_app.emit("quick-shout-wheel-cancel", ());
+                    continue;
+                }
+                ChatTriggerSignal::QuickShoutWheelClose => {
+                    let _ = chat_app.emit("quick-shout-wheel-close", ());
+                    continue;
+                }
+                _ => {}
+            }
+            if let ChatTriggerSignal::Escape(source) = signal.clone() {
                 let snapshot = foreground_snapshot();
                 if snapshot.state == ForegroundState::Game {
                     // The sidebar session is ending: buffered keys would never
@@ -445,7 +676,10 @@ pub fn start(app: tauri::AppHandle, title_keyword: String) {
             let (is_prepare, source) = match signal {
                 ChatTriggerSignal::Prepare(source) => (true, source),
                 ChatTriggerSignal::Show(source) => (false, source),
-                ChatTriggerSignal::Escape(_) => continue,
+                ChatTriggerSignal::Escape(_)
+                | ChatTriggerSignal::QuickShoutWheelOpen(_)
+                | ChatTriggerSignal::QuickShoutWheelCancel
+                | ChatTriggerSignal::QuickShoutWheelClose => continue,
             };
             if is_prepare {
                 let snapshot = foreground_snapshot();
@@ -757,6 +991,12 @@ fn run_keyboard_hook(app: tauri::AppHandle) {
         }
     };
 
+    let mouse = unsafe {
+        SetWindowsHookExW(windows::Win32::UI::WindowsAndMessaging::WH_MOUSE_LL, Some(wheel_mouse_hook), None, 0)
+    };
+    if let Err(error) = &mouse {
+        append_runtime_log(&app, "wheel.mouse_hook_failed", error.to_string());
+    }
     let mut message = MSG::default();
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
         unsafe {
@@ -764,7 +1004,52 @@ fn run_keyboard_hook(app: tauri::AppHandle) {
             DispatchMessageW(&message);
         }
     }
+    if let Ok(mouse) = mouse { let _ = unsafe { UnhookWindowsHookEx(mouse) }; }
     let _ = unsafe { UnhookWindowsHookEx(hook) };
+}
+
+fn press_wheel(binding: u32) -> bool {
+    if QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire) { return true; }
+    if !wheel_modifiers_match(binding) { return false; }
+    let snapshot = foreground_snapshot();
+    if snapshot.state != ForegroundState::Game { return false; }
+    if !QUICK_SHOUT_WHEEL_ACTIVE.swap(true, Ordering::AcqRel) {
+        GAME_WINDOW.store(unsafe { GetForegroundWindow() }.0 as isize, Ordering::Release);
+        super::raw_mouse::set_active(true);
+        if let Some(sender) = CHAT_TRIGGER_TX.get() {
+            let _ = sender.send(ChatTriggerSignal::QuickShoutWheelOpen(snapshot));
+        }
+    }
+    true
+}
+
+unsafe extern "system" fn wheel_mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    };
+    let binding = WHEEL_KEY.load(Ordering::Acquire);
+    let button = binding & 0xff;
+    if code >= 0 && matches!(button, 1 | 2 | 4..=6) {
+        let msg = wparam.0 as u32;
+        let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        let vk = match msg {
+            WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
+            WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
+            WM_MBUTTONDOWN | WM_MBUTTONUP => 4,
+            WM_XBUTTONDOWN | WM_XBUTTONUP => match event.mouseData >> 16 {
+                1 => 5, 2 => 6, _ => 0,
+            },
+            _ => 0,
+        };
+        if vk == button && event.flags & 1 == 0 {
+            let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN);
+            if (down && press_wheel(binding)) || (!down && release_wheel(vk)) {
+                return LRESULT(1);
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -787,6 +1072,20 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 HookEventSource::RemoteInjected => ChatTriggerSource::RemoteInjected,
                 HookEventSource::Physical => ChatTriggerSource::Physical,
             };
+
+        let message = wparam.0 as u32;
+        let shift_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+        let shift_up = message == WM_KEYUP || message == WM_SYSKEYUP;
+        let binding = WHEEL_KEY.load(Ordering::Acquire);
+        // Mouse drivers can emit synthetic keys. Self-injected events were excluded above.
+        if event.vkCode == (binding & 0xff) && event.vkCode != 0 {
+            if shift_down && press_wheel(binding) {
+                return LRESULT(1);
+            }
+            if shift_up && release_wheel(event.vkCode) {
+                return LRESULT(1);
+            }
+        }
 
         if CHAT_TRIGGER_ENABLED.load(Ordering::Acquire)
             && event.vkCode == CHAT_TRIGGER_VK.load(Ordering::Acquire)
@@ -818,6 +1117,19 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         }
 
         if event.vkCode == 0x1B {
+            // The webview handles Escape when focused. In fallback mode the game
+            // still owns keyboard focus, including when Shift is held.
+            if QUICK_SHOUT_WHEEL_ACTIVE.load(Ordering::Acquire)
+                && unsafe { GetForegroundWindow() }.0 as isize == GAME_WINDOW.load(Ordering::Acquire)
+                && !event.flags.contains(LLKHF_INJECTED)
+            {
+                if shift_down {
+                    if let Some(sender) = CHAT_TRIGGER_TX.get() {
+                        let _ = sender.send(ChatTriggerSignal::QuickShoutWheelCancel);
+                    }
+                }
+                return LRESULT(1);
+            }
             let trigger = resolve_escape_trigger(
                 wparam.0 as u32,
                 modifier_is_down(),

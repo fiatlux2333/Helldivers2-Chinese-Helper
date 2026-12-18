@@ -15,7 +15,7 @@ const emit = defineEmits<{
 
 const statusLabel = computed(() => {
   if (props.loading) return '检测中'
-  if (!props.diagnostic) return '等待检测'
+  if (!props.diagnostic) return '自动检测中'
   if (props.diagnostic.valid) return '目标可用'
 
   const labels: Record<TargetDiagnostic['status'], string> = {
@@ -68,7 +68,7 @@ const processLabel = computed(() => {
           <path d="M20 7v5h-5M4 17v-5h5" />
           <path d="M6.1 9A7 7 0 0 1 18.7 7L20 12M4 12l1.3 5A7 7 0 0 0 17.9 15" />
         </svg>
-        {{ loading ? '捕获中' : available ? '捕获 HD2' : '仅桌面版' }}
+        {{ loading ? '捕获中' : available ? '手动捕获' : '仅桌面版' }}
       </button>
     </div>
 

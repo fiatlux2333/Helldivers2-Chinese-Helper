@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { invoke } from '@tauri-apps/api/core'
+import WheelFace from '@/components/WheelFace.vue'
+import { controls, defaults, keyLabel, validWheelKey, wheelBinding } from '@/wheel'
+import { PhysicalSize, PhysicalPosition } from '@tauri-apps/api/window'
+import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { openUrl } from '@tauri-apps/plugin-opener'
 
 import TargetDiagnosticPanel from '@/components/TargetDiagnosticPanel.vue'
@@ -81,6 +86,8 @@ const MIN_QUICK_SHOUT_FOCUS_DELAY_MS = 100
 const MAX_QUICK_SHOUT_FOCUS_DELAY_MS = 1_000
 const QUICK_SHOUT_FOCUS_DELAY_STEP_MS = 50
 const DEFAULT_QUICK_SHOUT_FOCUS_DELAY_MS = 300
+const QUICK_SHOUT_WHEEL_SENSITIVITY_KEY = 'hd2cn.quickShoutWheelSensitivity'
+
 const MIN_GAME_INPUT_DELAY_MS = 10
 const MAX_GAME_INPUT_DELAY_MS = 30
 const GAME_INPUT_DELAY_STEP_MS = 5
@@ -109,7 +116,7 @@ const NOTICE_ACTION_LABELS: Record<ErrorRecoveryAction, string> = {
 }
 
 type NoticeTone = 'idle' | 'working' | 'success' | 'error'
-type AppView = 'compose' | 'translate' | 'stratagem' | 'settings'
+type AppView = 'wheel' | 'compose' | 'translate' | 'stratagem' | 'settings'
 type OutgoingMode = 'direct' | 'translate'
 type GameChatInputState = 'open' | 'closed' | 'unknown'
 
@@ -138,6 +145,75 @@ const isCheckingUpdates = ref(false)
 const isExportingLogs = ref(false)
 const isCalibrating = ref(false)
 const isQuickShouting = ref(false)
+const wheelOptions = reactive({ ...defaults })
+const wheelDraft = reactive({ ...defaults })
+const recordingWheel = ref(false)
+let pendingModifier = ''
+const wheelClearTimer = ref<number | undefined>(undefined)
+
+function stopWheelRecording() {
+  window.clearTimeout(wheelClearTimer.value)
+  wheelClearTimer.value = undefined
+  pendingModifier = ''
+  recordingWheel.value = false
+}
+
+function recordWheelMouse(event: MouseEvent) {
+  if (!recordingWheel.value) {
+    if (event.type === 'click') recordingWheel.value = true
+    return
+  }
+  if (event.type === 'mousedown' && event.button === 0) return
+  event.preventDefault()
+  if (wheelClearTimer.value !== undefined || (event.type === 'click' && !event.detail)) return
+  const binding = wheelBinding(event)
+  if (binding) wheelDraft.key = binding
+  stopWheelRecording()
+}
+
+function recordWheelKey(event: KeyboardEvent) {
+  if (!recordingWheel.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (event.repeat) return
+  if (event.code === 'Escape') {
+    if (event.type === 'keyup') {
+      stopWheelRecording()
+    } else if (wheelClearTimer.value === undefined) {
+      pendingModifier = ''
+      wheelClearTimer.value = window.setTimeout(() => {
+        wheelDraft.key = ''
+        stopWheelRecording()
+        setNotice('idle', '轮盘快捷键待移除', '保存后生效，快捷喊话预设将保留。')
+      }, 1000)
+    }
+    return
+  }
+  if (wheelClearTimer.value !== undefined) return
+  if (event.type === 'keyup') {
+    if (event.code !== pendingModifier || !pendingModifier) return
+    wheelDraft.key = pendingModifier
+    stopWheelRecording()
+    return
+  }
+  pendingModifier = ''
+  const singleModifier = (event.key === 'Shift' && !event.ctrlKey) ||
+    (event.key === 'Control' && !event.shiftKey)
+  if (singleModifier && !event.altKey && !event.metaKey) {
+    if (validWheelKey(event.code)) pendingModifier = event.code
+    return
+  }
+  if (['Control', 'Alt', 'Meta'].includes(event.key)) return
+  const binding = wheelBinding(event)
+  if (binding) wheelDraft.key = binding
+  else setErrorTextNotice('无法录制', '请使用字母、数字、小键盘数字、F1–F24、空格、Tab 或标点键，可搭配 Ctrl、Alt、Shift。')
+  recordingWheel.value = false
+}
+let wheelShown = false
+let wheelCancelled = false
+let wheelFinishing = false
+const quickShoutWheelOpening = ref(false)
+const quickShoutWheelClosePending = ref(false)
 const isStratagemRunning = ref(false)
 const isRecoveringInput = ref(false)
 const quickHotkeyRecordingIndex = ref<number | null>(null)
@@ -150,7 +226,7 @@ const captureToken = ref(0)
 const submitOnEnterRelease = ref<SubmitIntent | null>(null)
 const noticeTone = ref<NoticeTone>('idle')
 const noticeTitle = ref('等待目标')
-const noticeMessage = ref('先捕获游戏窗口，再输入消息或配置聊天翻译。')
+const noticeMessage = ref('正在自动查找绝地潜兵 2 的游戏窗口。')
 const noticeActions = ref<ErrorRecoveryAction[]>([])
 const lastOutgoingTranslation = ref<string | null>(null)
 const translationHistory = ref<TranslationHistoryItem[]>([])
@@ -933,6 +1009,47 @@ async function exportLogs(): Promise<void> {
   }
 }
 
+let probeTimer: number | undefined
+let probing = false
+function probeBusy() {
+  return anyBusy.value || wheelShown || wheelFinishing || quickShoutWheelOpening.value ||
+    gameOverlay.isCompact.value || isRefreshing.value
+}
+
+async function detectGame() {
+  if (probing || probeBusy()) return
+  probing = true
+  const token = captureToken.value
+  const previous = activeGeneration.value
+  try {
+    const session = await invoke<Awaited<ReturnType<typeof beginProbeSession>> | null>('auto_probe_game')
+    if (token !== captureToken.value || previous !== activeGeneration.value || probeBusy()) return
+    if (!session) {
+      if (previous !== null) {
+        activeGeneration.value = null
+        target.value = null
+        overlayArmed.value = false
+        closeGameChatInput('game_unavailable')
+        setNotice('idle', '等待游戏窗口', '游戏启动或还原后会自动重新检测。')
+      }
+      return
+    }
+    const changed = previous !== session.generation
+    activeGeneration.value = session.generation
+    target.value = normalizeTarget(session.diagnostic, session.integrity)
+    overlayArmed.value = savedSettings.gameOverlayEnabled
+    if (changed && noticeTone.value === 'idle') {
+      setNotice('success', '已自动锁定 HD2', '可直接输入消息或使用快捷喊话。')
+    }
+  } catch (error) {
+    if (token === captureToken.value && !probeBusy() && noticeTitle.value !== '自动检测失败' && !previous) {
+      setErrorNotice('自动检测失败', error)
+    }
+  } finally {
+    probing = false
+  }
+}
+
 async function refreshTarget(): Promise<TargetDiagnostic> {
   isRefreshing.value = true
   try {
@@ -1414,12 +1531,12 @@ async function expandOverlayToFull(): Promise<void> {
   focusInput()
 }
 
-async function runQuickShout(shout: QuickShout, source: 'button' | 'hotkey'): Promise<void> {
+async function runQuickShout(shout: QuickShout, source: 'button' | 'hotkey' | 'wheel'): Promise<void> {
   if (isQuickShouting.value || anyBusy.value) return
   // Prefer a captured generation for button clicks, but still allow last-target /
   // foreground fallback so one-key shout works after the assistant is reopened.
   const generation = source === 'button' ? activeGeneration.value ?? undefined : undefined
-  const compactComposerWasFocused = source === 'hotkey' && gameOverlay.isComposerFocused.value
+  const compactComposerWasFocused = source !== 'button' && gameOverlay.isComposerFocused.value
   const opId = nextClientOperationId('quick-shout')
   recordStage(
     'client.quick_shout',
@@ -1510,6 +1627,116 @@ async function runQuickShout(shout: QuickShout, source: 'button' | 'hotkey'): Pr
       await gameOverlay.focusComposer()
     }
     recordStage('client.quick_shout', opId, 'finish', `succeeded=${succeeded}`)
+  }
+}
+
+function loadWheel() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('hd2cn.wheel') || '{}')
+    for (const [name,,min,max] of controls) {
+      const value = Number(saved[name] ?? (name === 'sensitivity' ? localStorage.getItem(QUICK_SHOUT_WHEEL_SENSITIVITY_KEY) : undefined))
+      if (value >= min && value <= max) wheelOptions[name] = value
+    }
+    if (saved.key === '' || validWheelKey(saved.key)) wheelOptions.key = saved.key
+  } catch { /* use defaults */ }
+  Object.assign(wheelDraft, wheelOptions)
+}
+
+async function syncWheel() {
+  if (desktopRuntime) await invoke('configure_wheel', { key: savedSettings.quickShouts.length ? wheelOptions.key : '' })
+}
+
+async function saveWheel() {
+  const reserved = [restoreHotkey.accelerator.value, captureHotkey.accelerator.value,
+    ...settingsDraft.quickShouts.map(item => item.hotkey), ...settingsDraft.stratagemMacros.map(item => item.hotkey)]
+  if (wheelDraft.key && (wheelDraft.key.split('+').pop() === settingsDraft.overlayChatKey ||
+      reserved.some(key => formatHotkeyLabel(key).toLowerCase() === keyLabel(wheelDraft.key).toLowerCase()))) {
+    setErrorTextNotice('按键冲突', '轮盘键与聊天键或其他快捷键冲突，请重新录制。')
+    return
+  }
+  if (!await saveSettings({ quiet: true })) return
+  Object.assign(wheelOptions, wheelDraft)
+  try {
+    await syncWheel()
+    localStorage.setItem('hd2cn.wheel', JSON.stringify(wheelOptions))
+    setNotice('success', '轮盘已保存', wheelOptions.key
+      ? '在游戏中按住 ' + keyLabel(wheelOptions.key) + ' 打开轮盘'
+      : '轮盘快捷键已移除，快捷喊话预设已保留。')
+  } catch (error) { setErrorNotice('轮盘设置失败', error) }
+}
+
+async function finishWheel() {
+  if (quickShoutWheelOpening.value) {
+    quickShoutWheelClosePending.value = true
+    return
+  }
+  if (wheelFinishing || !wheelShown) return
+  wheelFinishing = true
+  wheelShown = false
+  let send = false
+  try {
+    try {
+      await invoke('wheel_focus', { restore: true })
+      send = !wheelCancelled
+    } catch (error) {
+      if (!wheelCancelled) setErrorNotice('轮盘未能返回游戏', error)
+    }
+    // Resolve the selection while the webview is still running.
+    try {
+      await emitTo('quick-shout-wheel', 'quick-shout-wheel-finish', send)
+    } finally {
+      const wheel = await WebviewWindow.getByLabel('quick-shout-wheel')
+      await wheel?.hide()
+    }
+  } finally {
+    wheelFinishing = false
+  }
+}
+
+async function openQuickShoutWheel(foreground: GameForegroundEvent): Promise<void> {
+  if (wheelFinishing || wheelShown || quickShoutWheelOpening.value || anyBusy.value || quickShoutHotkeys.isSyncing.value) return
+  const phrases = savedSettings.quickShouts.filter((item) => item.message.trim().length > 0)
+  if (!phrases.length) {
+    setNotice('idle', '还没有快捷短语', '请在轮盘页添加并保存快捷喊话。')
+    return
+  }
+  const area = foreground.workArea
+  if (!area) return
+  quickShoutWheelOpening.value = true
+  quickShoutWheelClosePending.value = false
+  try {
+    const wheel = await WebviewWindow.getByLabel('quick-shout-wheel')
+    if (!wheel) throw new Error('快捷喊话轮盘窗口尚未创建')
+    const logicalSize = wheelOptions.size
+    wheelCancelled = false
+
+    const scale = foreground.scaleFactor ?? 1
+    const physicalSize = Math.max(1, Math.min(Math.round(logicalSize * scale), area.width, area.height))
+    await wheel.setIgnoreCursorEvents(false)
+    await wheel.setPosition(new PhysicalPosition(
+      Math.round(area.x + (area.width - physicalSize) / 2),
+      Math.round(area.y + (area.height - physicalSize) / 2),
+    ))
+    await wheel.setSize(new PhysicalSize(physicalSize, physicalSize))
+    await emitTo('quick-shout-wheel', 'quick-shout-wheel-show', {
+      phrases,
+      options: { ...wheelOptions },
+    })
+    await wheel.show()
+    wheelShown = true
+    try {
+      await invoke('wheel_focus', { restore: false })
+    } catch (error) {
+      wheelCancelled = true
+      quickShoutWheelClosePending.value = true
+      throw error
+    }
+  } finally {
+    quickShoutWheelOpening.value = false
+    if (quickShoutWheelClosePending.value) {
+      quickShoutWheelClosePending.value = false
+      await finishWheel()
+    }
   }
 }
 
@@ -2185,11 +2412,13 @@ function onKeyup(event: KeyboardEvent): void {
 }
 
 function showView(view: AppView): void {
+  stopWheelRecording()
   activeView.value = view
   if (view === 'compose') focusInput()
 }
 
 onMounted(async () => {
+  loadWheel()
   focusInput()
   try {
     const [settings, languages] = await Promise.all([getTranslationSettings(), listOcrLanguages()])
@@ -2197,6 +2426,18 @@ onMounted(async () => {
     ocrLanguages.value = languages
     if (desktopRuntime) {
       unlisteners.push(
+        await listen<GameForegroundEvent>('quick-shout-wheel-open', (event) => {
+          void openQuickShoutWheel(event.payload).catch((error) => setErrorTextNotice('轮盘打开失败', error))
+        }),
+        await listen<QuickShout>('quick-shout-wheel-selected', (event) => {
+          void runQuickShout(event.payload, 'wheel')
+        }),
+        await listen<void>('quick-shout-wheel-close', () => void finishWheel()),
+        await listen<void>('quick-shout-wheel-cancel', () => {
+          if (wheelFinishing) return
+          wheelCancelled = true
+          void finishWheel()
+        }),
         await listen<GameForegroundEvent>('game-chat-key-physical', (event) => {
           if (event.payload.state === 'game') observePhysicalGameChatKey()
         }),
@@ -2213,6 +2454,7 @@ onMounted(async () => {
             .catch((error) => setErrorNotice('窗口恢复失败', error))
         }),
       )
+      await syncWheel().catch(error => setErrorNotice('轮盘按键冲突', error))
       await restoreHotkey.ensureRegistered()
       await captureHotkey.applyAccelerator(settings.captureHotkey)
       await quickShoutHotkeys.sync(settings.quickShouts)
@@ -2223,10 +2465,17 @@ onMounted(async () => {
     setErrorNotice('初始化失败', error)
   }
   if (!desktopRuntime) await refreshTarget()
-  else void runUpdateCheck(false)
+  else {
+    void detectGame()
+    probeTimer = window.setInterval(detectGame, 2500)
+    void runUpdateCheck(false)
+  }
 })
 
 onUnmounted(() => {
+  stopWheelRecording()
+  window.clearInterval(probeTimer)
+  captureToken.value += 1
   for (const unlisten of unlisteners.splice(0)) unlisten()
   stopQuickHotkeyRecording()
   stopStratagemHotkeyRecording()
@@ -2246,6 +2495,7 @@ onUnmounted(() => {
           <button :class="{ active: activeView === 'compose' }" type="button" @click="showView('compose')">发言</button>
           <button :class="{ active: activeView === 'translate' }" type="button" @click="showView('translate')">聊天翻译</button>
           <button :class="{ active: activeView === 'stratagem' }" type="button" @click="showView('stratagem')">战备</button>
+          <button :class="{ active: activeView === 'wheel' }" type="button" @click="showView('wheel')">轮盘&amp;快捷键</button>
           <button :class="{ active: activeView === 'settings' }" type="button" @click="showView('settings')">设置</button>
         </nav>
         <label class="overlay-mode-toggle" title="切换中文输入位置">
@@ -2281,7 +2531,8 @@ onUnmounted(() => {
             <section class="quick-shout-panel" aria-labelledby="quick-shout-heading">
               <div class="subsection-heading">
                 <div><p class="eyebrow">QUICK COMMS</p><h3 id="quick-shout-heading">一键喊话</h3></div>
-                <span>自动打开聊天并发送</span>
+                <span v-if="wheelOptions.key">按住 {{ keyLabel(wheelOptions.key) }} 打开轮盘</span>
+                <span v-else>轮盘快捷键未绑定</span>
               </div>
               <div v-if="savedSettings.quickShouts.length" class="quick-shout-grid">
                 <button
@@ -2297,7 +2548,7 @@ onUnmounted(() => {
                   <kbd v-if="shout.hotkey">{{ formatHotkeyLabel(shout.hotkey) }}</kbd>
                 </button>
               </div>
-              <div v-else class="empty-inline">在设置中添加快捷喊话</div>
+              <div v-else class="empty-inline">在轮盘页添加快捷喊话</div>
             </section>
             <div class="notice" :data-tone="noticeTone" role="status" aria-live="polite">
               <span class="notice-signal" aria-hidden="true"></span>
@@ -2518,6 +2769,60 @@ onUnmounted(() => {
             </div>
           </template>
 
+          <template v-else-if="activeView === 'wheel'">
+            <div class="section-heading composer-heading">
+              <div><p class="eyebrow">QUICK COMMS</p><h2>喊话轮盘</h2></div>
+              <button class="primary-button compact" :disabled="anyBusy" @click="saveWheel">保存轮盘</button>
+            </div>
+            <div class="settings-form">
+              <div class="wheel-preview">
+                <WheelFace :options="wheelDraft" :phrases="settingsDraft.quickShouts" :selected="0"
+                  :style="{ transform: 'scale(' + wheelDraft.size / 1400 + ')' }" />
+              </div>
+              <div class="settings-row">
+                <div class="wheel-binding">
+                  <span>轮盘快捷键</span>
+                  <button type="button" class="secondary-button" :disabled="anyBusy" :aria-pressed="recordingWheel"
+                    @click="recordWheelMouse" @mousedown="recordWheelMouse" @blur="stopWheelRecording"
+                    @contextmenu.prevent @auxclick.prevent @mouseup.prevent
+                    @keydown="recordWheelKey" @keyup="recordWheelKey">
+                    {{ wheelClearTimer !== undefined ? '按住 Esc 清除…' : recordingWheel ? '请按快捷键…' : (keyLabel(wheelDraft.key) || '未绑定') + ' · 录制' }}
+                  </button>
+                </div>
+                <button class="ghost-button" @click="Object.assign(wheelDraft, defaults)">恢复默认外观与按键</button>
+              </div>
+              <p class="setting-help">点击录制后按键，或在录制按钮上按鼠标左键、中键、右键或侧键，可搭配 Ctrl、Alt、Shift。短按 Esc 取消，长按 Esc 1 秒清除，保存后生效。</p>
+              <p class="setting-help">额外侧键若无法识别，请在鼠标驱动中将它映射为 F13–F24 或小键盘数字，再按侧键录制。请选择随按随放的单键映射。</p>
+              <div class="wheel-controls">
+                <label v-for="[name,title,min,max,step,unit] in controls" :key="name">
+                  <span class="delay-setting-label">{{ title }} <output>{{ wheelDraft[name] }}{{ unit }}</output></span>
+                  <input v-model.number="wheelDraft[name]" type="range" :min="min" :max="max" :step="step" />
+                </label>
+              </div>
+              <p class="setting-help">按 Esc 或移回中心取消。短语按列表顺序顺时针排列，宽度会随数量和半径自动限制。</p>
+              <section class="quick-shout-settings" aria-labelledby="quick-shout-settings-heading">
+                <div class="subsection-heading">
+                  <div><p class="eyebrow">QUICK COMMS</p><h3 id="quick-shout-settings-heading">快捷喊话预设 <small class="preset-limit">最大可添加12条</small></h3></div>
+                  <button class="secondary-button" type="button" :disabled="anyBusy || settingsDraft.quickShouts.length >= 12" @click="addQuickShout">添加</button>
+                </div>
+                <div class="quick-shout-editor-list">
+                  <div v-for="(shout, index) in settingsDraft.quickShouts" :key="index" class="quick-shout-editor">
+                    <label>名称<input v-model="shout.label" maxlength="24" type="text" /></label>
+                    <label>实际发送文本<input v-model="shout.message" maxlength="100" type="text" /></label>
+                    <div class="quick-hotkey-field">
+                      <span class="field-label">全局热键</span>
+                      <strong>{{ shout.hotkey ? formatHotkeyLabel(shout.hotkey) : '未绑定' }}</strong>
+                      <button class="secondary-button" type="button" :disabled="anyBusy" @click="quickHotkeyRecordingIndex === index ? stopQuickHotkeyRecording() : startQuickHotkeyRecording(index)">{{ quickHotkeyRecordingIndex === index ? '按组合键…' : '录制' }}</button>
+                      <button class="ghost-button" type="button" :disabled="anyBusy || !shout.hotkey" @click="shout.hotkey = ''">清除</button>
+                      <button class="ghost-button danger-action" type="button" :disabled="anyBusy" @click="removeQuickShout(index)">删除</button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+              <div class="settings-actions"><button class="primary-button compact" :disabled="anyBusy" @click="saveWheel">保存轮盘</button><span role="status">{{ noticeTitle }} · {{ noticeMessage }}</span></div>
+            </div>
+          </template>
+
           <template v-else>
             <div class="section-heading composer-heading"><div><p class="eyebrow">TRANSLATION API</p><h2>翻译与热键设置</h2></div><span class="key-status">{{ savedSettings.apiKeyConfigured ? 'Key 已保存' : '未配置 Key' }}</span></div>
             <form class="settings-form" @submit.prevent="saveSettings()">
@@ -2563,25 +2868,7 @@ onUnmounted(() => {
                 <span class="delay-setting-label">聊天框文字焦点等待 <output>{{ settingsDraft.quickShoutFocusDelayMs }} ms</output></span>
                 <input v-model.number="settingsDraft.quickShoutFocusDelayMs" type="range" :min="MIN_QUICK_SHOUT_FOCUS_DELAY_MS" :max="MAX_QUICK_SHOUT_FOCUS_DELAY_MS" :step="QUICK_SHOUT_FOCUS_DELAY_STEP_MS" />
               </label>
-              <section class="quick-shout-settings" aria-labelledby="quick-shout-settings-heading">
-                <div class="subsection-heading">
-                  <div><p class="eyebrow">QUICK COMMS</p><h3 id="quick-shout-settings-heading">快捷喊话预设</h3></div>
-                  <button class="secondary-button" type="button" :disabled="anyBusy || settingsDraft.quickShouts.length >= 12" @click="addQuickShout">添加</button>
-                </div>
-                <div class="quick-shout-editor-list">
-                  <div v-for="(shout, index) in settingsDraft.quickShouts" :key="index" class="quick-shout-editor">
-                    <label>名称<input v-model="shout.label" maxlength="24" type="text" /></label>
-                    <label>实际发送文本<input v-model="shout.message" maxlength="100" type="text" /></label>
-                    <div class="quick-hotkey-field">
-                      <span class="field-label">全局热键</span>
-                      <strong>{{ shout.hotkey ? formatHotkeyLabel(shout.hotkey) : '未绑定' }}</strong>
-                      <button class="secondary-button" type="button" :disabled="anyBusy" @click="quickHotkeyRecordingIndex === index ? stopQuickHotkeyRecording() : startQuickHotkeyRecording(index)">{{ quickHotkeyRecordingIndex === index ? '按组合键…' : '录制' }}</button>
-                      <button class="ghost-button" type="button" :disabled="anyBusy || !shout.hotkey" @click="shout.hotkey = ''">清除</button>
-                      <button class="ghost-button danger-action" type="button" :disabled="anyBusy" @click="removeQuickShout(index)">删除</button>
-                    </div>
-                  </div>
-                </div>
-              </section>
+
               <div class="settings-row"><div><span class="field-label">截图翻译热键</span><strong>{{ captureHotkey.hotkeyLabel.value }}</strong></div><button class="secondary-button" type="button" :disabled="anyBusy" @click="captureHotkey.isRecording.value ? captureHotkey.cancelRecording() : captureHotkey.startRecording()">{{ captureHotkey.isRecording.value ? '按下新组合键…' : '重新绑定' }}</button></div>
               <div class="settings-row"><div><span class="field-label">助手唤回热键</span><strong>{{ restoreHotkey.hotkeyLabel.value }}</strong></div><button class="secondary-button" type="button" :disabled="anyBusy" @click="restoreHotkey.isRecording.value ? restoreHotkey.cancelRecording() : restoreHotkey.startRecording()">{{ restoreHotkey.isRecording.value ? '按下新组合键…' : '重新绑定' }}</button></div>
               <p class="security-note">API Key 以明文 UTF-8 JSON 保存在当前 Windows 用户的应用配置目录。</p>
@@ -2619,6 +2906,7 @@ onUnmounted(() => {
 .workspace { width: min(100%, 1180px); }
 .app-header { flex-wrap: wrap; }
 .view-tabs { display: flex; gap: 4px; margin-left: auto; padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: #121510; }
+.view-tabs button { white-space: nowrap; }
 .view-tabs button, .segmented-control button { min-height: 34px; padding: 0 13px; border: 0; border-radius: 5px; background: transparent; color: var(--text-muted); cursor: pointer; font-weight: 700; font-size: 12px; }
 .view-tabs button.active, .segmented-control button[aria-pressed='true'] { background: var(--surface-raised); color: var(--accent); }
 .update-banner { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 20px; border-top: 1px solid rgba(230, 200, 76, .35); border-bottom: 1px solid rgba(230, 200, 76, .35); background: rgba(230, 200, 76, .08); }
@@ -2681,6 +2969,7 @@ onUnmounted(() => {
 .stratagem-global-delay-actions .secondary-button, .stratagem-global-delay-actions .ghost-button { min-height: 32px; padding: 0 12px; border-radius: 6px; font-size: 11px; }
 .subsection-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 11px; }
 .subsection-heading h3 { margin: 2px 0 0; color: var(--text); font-size: 15px; letter-spacing: 0; }
+.preset-limit { margin-left: 6px; color: var(--text-muted); font-size: 12px; font-weight: 400; white-space: nowrap; }
 .subsection-heading > span { color: var(--text-muted); font-size: 10px; }
 .quick-shout-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .quick-shout-button { display: grid; grid-template-rows: 20px 17px; min-width: 0; min-height: 52px; align-content: center; justify-items: start; padding: 7px 10px; overflow: hidden; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface-soft); color: var(--text-secondary); cursor: pointer; text-align: left; }
@@ -2726,6 +3015,11 @@ onUnmounted(() => {
 .delay-setting-label { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .delay-setting-label output { color: var(--accent); font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 .quick-shout-settings { padding-top: 4px; border-top: 1px solid var(--line); }
+.wheel-preview { display:grid; place-content:center; height:310px; overflow:hidden; background:#11140f; border:1px solid var(--line); border-radius:8px; }
+.wheel-binding { display:flex; align-items:center; gap:12px; }
+.wheel-binding button[aria-pressed="true"] { color:var(--accent); border-color:var(--accent); }
+.wheel-controls { display:grid; grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); gap:12px 20px; }
+.setting-help { margin: -4px 0 12px; color: var(--text-muted); font-size: 11px; line-height: 1.45; }
 .stratagem-settings { margin-top: 2px; }
 .quick-shout-editor-list { display: grid; gap: 9px; }
 .quick-shout-editor { display: grid; grid-template-columns: minmax(100px, .55fr) minmax(180px, 1.45fr); gap: 10px; padding: 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-soft); }
